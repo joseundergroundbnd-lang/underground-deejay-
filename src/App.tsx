@@ -614,15 +614,27 @@ export default function App() {
       });
 
       try {
-        // Only decode full AudioBuffer into browser RAM for compact files (<= 35 MB).
-        // Larger sets (e.g. 130 MB - 2 GB MP3/WAV) skip full-RAM PCM decode so the browser never runs out of memory.
+        // Decode full AudioBuffer into clean 16 kHz WAV windows when safe:
+        // - MP3 & WAV > 45 MB use streaming header-preserving slicing (zero RAM spike, works up to 2 GB).
+        // - Container formats (M4A, MP4, AAC, FLAC, OGG, AIFF) cannot be raw byte-sliced mid-file without
+        //   losing container headers, so allow browser decode up to 160 MB for crisp 16 kHz ACRCloud WAV chunks.
         let decodedBuffer: AudioBuffer | null = null;
-        if (file.size <= 35 * 1024 * 1024) {
+        const lowerFileName = file.name.toLowerCase();
+        const isStreamSliceableFormat =
+          lowerFileName.endsWith('.mp3') ||
+          lowerFileName.endsWith('.wav') ||
+          file.type === 'audio/mpeg' ||
+          file.type === 'audio/mp3' ||
+          file.type === 'audio/wav' ||
+          file.type === 'audio/x-wav';
+        const maxDecodeBytes = isStreamSliceableFormat ? 45 * 1024 * 1024 : 160 * 1024 * 1024;
+
+        if (file.size <= maxDecodeBytes) {
           try {
             setAnalysisProgress({
               percent: 9,
-              label: `Decodificando audio para cabina (${sizeMb} MB)...`,
-              detail: 'Preparando forma de onda y detección física de BPM',
+              label: `Decodificando audio para cabina y huella acústica (${sizeMb} MB)...`,
+              detail: 'Preparando tramos WAV 16 kHz limpios y detección física de BPM',
             });
             decodedBuffer = await djAudioEngine.decodeAudioFile(file);
           } catch {
@@ -654,6 +666,8 @@ export default function App() {
         const collectedCandidates: ChunkTrackCandidate[] = [];
         let completedChunks = 0;
         let lastChunkError: string | null = null;
+        let fingerprintDiagnostic: string | null = null;
+        let serverFingerprintProvider: string | null = fingerprintProvider;
         let nextIdx = 0;
         const concurrency = fingerprintProvider ? Math.min(2, chunks.length) : 1;
 
@@ -712,6 +726,8 @@ export default function App() {
 
             const data = await parseApiJson<{
               tracks?: ChunkTrackCandidate[];
+              fingerprintProvider?: string | null;
+              fingerprintDiagnostic?: string | null;
               error?: string;
             }>(res);
             return { ok: res.ok, status: res.status, data };
@@ -730,6 +746,12 @@ export default function App() {
             const useJson = attempt >= 1;
             try {
               const result = await sendSingleChunk(chunk, useJson);
+              if (result.data.fingerprintProvider !== undefined) {
+                serverFingerprintProvider = result.data.fingerprintProvider;
+              }
+              if (result.data.fingerprintDiagnostic && !fingerprintDiagnostic) {
+                fingerprintDiagnostic = result.data.fingerprintDiagnostic;
+              }
               if (result.ok && Array.isArray(result.data.tracks)) {
                 collectedCandidates.push(...result.data.tracks);
                 succeeded = true;
@@ -826,9 +848,26 @@ export default function App() {
         });
 
         applySession(finalSession, decodedBuffer);
-        showNotice(
-          `Sesión "${file.name}" (${sizeMb} MB) analizada: ${finalSession.tracks.length} temas listos`
-        );
+        const verifiedHits = mergedCandidates.filter((c) => Boolean(c.fingerprintProvider)).length;
+        if (fingerprintDiagnostic && verifiedHits === 0) {
+          setAnalyzeError(fingerprintDiagnostic);
+          showNotice(`Sesión cargada, pero ACRCloud devolvió un aviso: revisa la configuración.`);
+        } else if (!serverFingerprintProvider && verifiedHits === 0) {
+          setAnalyzeError(
+            'Este servidor no tiene activo el reconocimiento acústico tipo Shazam (ACRCloud/AudD). Para acertar canciones en sesiones MP3/WAV propias, usa tu enlace de Vercel tras hacer Redeploy con ACRCLOUD_HOST, ACRCLOUD_ACCESS_KEY y ACRCLOUD_ACCESS_SECRET.'
+          );
+          showNotice(
+            `Sesión "${file.name}" cargada en cabina (sin motor Shazam activo en este servidor).`
+          );
+        } else if (verifiedHits > 0) {
+          showNotice(
+            `Sesión "${file.name}" (${sizeMb} MB): ${verifiedHits}/${finalSession.tracks.length} temas verificados por huella acústica`
+          );
+        } else {
+          showNotice(
+            `Sesión "${file.name}" (${sizeMb} MB) analizada: ${finalSession.tracks.length} temas listos`
+          );
+        }
       } catch (err) {
         if (controller.signal.aborted) return;
         setAnalyzeError(

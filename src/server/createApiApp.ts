@@ -23,7 +23,7 @@ import {
 } from '../utils/audioChunker';
 import {
   getConfiguredFingerprintProvider,
-  identifyAudioFingerprint,
+  identifyAudioFingerprintDetailed,
 } from './audioFingerprint';
 import type { GroundingSource, MixSession, TrackItem } from '../types/dj';
 
@@ -733,13 +733,14 @@ export function createApiApp(): express.Express {
       const audioBuffer = file ? file.buffer : Buffer.from(bodyBase64, 'base64');
 
       // PRIORITY #1: Real Shazam-grade acoustic fingerprinting (ACRCloud / AudD) when configured.
-      // Returns exact verified track identity immediately with zero LLM hallucination!
-      const fpMatch = await identifyAudioFingerprint(
+      // Uses dual-offset probing (start + mid-window) and returns exact verified track identity with zero LLM hallucination.
+      const fpResult = await identifyAudioFingerprintDetailed(
         audioBuffer,
         file?.originalname || fileName,
         mimeType
       );
-      if (fpMatch) {
+      if (fpResult.match) {
+        const fpMatch = fpResult.match;
         const providerTag = fpMatch.provider === 'acrcloud' ? 'ACRCloud' : 'AudD';
         const verifiedTrack: ChunkTrackCandidate = {
           timestampSec: windowStartSec,
@@ -760,7 +761,12 @@ export function createApiApp(): express.Express {
           directAppleMusicUrl: fpMatch.appleMusicUrl,
           transitionNote: `Identificado por huella acústica real (${providerTag}).`,
         };
-        return res.json({ tracks: [verifiedTrack], provider: fpMatch.provider });
+        return res.json({
+          tracks: [verifiedTrack],
+          provider: fpMatch.provider,
+          fingerprintProvider: fpResult.provider,
+          fingerprintStatusCode: fpResult.statusCode,
+        });
       }
 
       // FALLBACK: Gemini audio listening with STRICT ANTI-HALLUCINATION guardrails
@@ -850,7 +856,12 @@ export function createApiApp(): express.Express {
         };
       });
 
-      return res.json({ tracks });
+      return res.json({
+        tracks,
+        fingerprintProvider: fpResult.provider,
+        fingerprintStatusCode: fpResult.statusCode,
+        fingerprintDiagnostic: fpResult.diagnostic,
+      });
     } catch (err) {
       const friendly = formatFriendlyApiError(err);
       console.error('Error in /api/analyze-audio-chunk:', err);
@@ -941,27 +952,79 @@ export function createApiApp(): express.Express {
           .filter((item): item is GroundingSource => item !== null)
           .slice(0, 6);
 
-        // Preserve verified direct Spotify/YouTube links from fingerprinted Stage A candidates
-        if (Array.isArray(parsed.tracks) && fingerprintedCount > 0) {
-          for (const raw of parsed.tracks as RawTrackPayload[]) {
+        // Lock verified artist, title, links & metadata from fingerprinted Stage A candidates
+        // so Stage B enrichment can NEVER drop or overwrite a real Shazam/ACRCloud match.
+        if (fingerprintedCount > 0) {
+          const parsedTracks: RawTrackPayload[] = Array.isArray(parsed.tracks)
+            ? (parsed.tracks as RawTrackPayload[])
+            : [];
+          const matchedCandidateSet = new Set<number>();
+
+          for (const raw of parsedTracks) {
             const rawSec =
               typeof raw.timestampSec === 'number'
                 ? raw.timestampSec
                 : parseTimestampToSeconds(String(raw.timestamp || '00:00'));
-            const matchedCand = candidates.find(
-              (c) =>
-                c.fingerprintProvider &&
+            const matchedIdx = candidates.findIndex(
+              (c, idx) =>
+                Boolean(c.fingerprintProvider) &&
+                !matchedCandidateSet.has(idx) &&
                 (Math.abs(c.timestampSec - rawSec) <= 35 ||
                   (raw.title &&
                     c.title.toLowerCase().includes(String(raw.title).toLowerCase().slice(0, 12))))
             );
-            if (matchedCand) {
+            if (matchedIdx !== -1) {
+              matchedCandidateSet.add(matchedIdx);
+              const matchedCand = candidates[matchedIdx];
+              raw.artist = matchedCand.artist;
+              raw.title = matchedCand.title;
+              raw.label = raw.label || matchedCand.label;
+              raw.year = raw.year || matchedCand.year;
+              raw.confidence = Math.max(Number(raw.confidence) || 0, matchedCand.confidence);
               raw.directSpotifyUrl = matchedCand.directSpotifyUrl;
               raw.directYoutubeUrl = matchedCand.directYoutubeUrl;
               raw.directAppleMusicUrl = matchedCand.directAppleMusicUrl;
               raw.fingerprintProvider = matchedCand.fingerprintProvider;
             }
           }
+
+          // Re-insert any fingerprinted candidate that Gemini omitted
+          candidates.forEach((cand, idx) => {
+            if (cand.fingerprintProvider && !matchedCandidateSet.has(idx)) {
+              parsedTracks.push({
+                timestamp: cand.timestamp,
+                timestampSec: cand.timestampSec,
+                artist: cand.artist,
+                title: cand.title,
+                label: cand.label,
+                year: cand.year,
+                bpm: cand.bpm,
+                camelotKey: cand.camelotKey,
+                musicalKey: cand.musicalKey,
+                genre: cand.genre,
+                energy: cand.energy,
+                confidence: cand.confidence,
+                directSpotifyUrl: cand.directSpotifyUrl,
+                directYoutubeUrl: cand.directYoutubeUrl,
+                directAppleMusicUrl: cand.directAppleMusicUrl,
+                fingerprintProvider: cand.fingerprintProvider,
+                transitionNote: cand.transitionNote,
+              });
+            }
+          });
+
+          parsedTracks.sort((a, b) => {
+            const aSec =
+              typeof a.timestampSec === 'number'
+                ? a.timestampSec
+                : parseTimestampToSeconds(String(a.timestamp || '00:00'));
+            const bSec =
+              typeof b.timestampSec === 'number'
+                ? b.timestampSec
+                : parseTimestampToSeconds(String(b.timestamp || '00:00'));
+            return aSec - bSec;
+          });
+          parsed.tracks = parsedTracks;
         }
 
         const verifiedSession = normalizeSessionPayload(parsed, {

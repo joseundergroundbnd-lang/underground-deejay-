@@ -13,25 +13,29 @@ import {
   planByteSliceChunks,
 } from './audioChunker';
 
-test('planAudioChunks covers short, medium, and multi-hour sessions with <= 550 KB chunks every ~2 min', () => {
+test('planAudioChunks covers short, medium, and multi-hour sessions with <= 480 KB 16kHz WAV chunks', () => {
   const shortPlan = planAudioChunks(22);
   assert.equal(shortPlan.length, 1);
   assert.deepEqual(shortPlan[0], { index: 0, startSec: 0, endSec: 22 });
 
-  const mediumPlan = planAudioChunks(10 * 60); // 10 min
+  const fiveMinPlan = planAudioChunks(5 * 60); // 5 min -> contiguous overlapping 14s windows
+  assert.ok(fiveMinPlan.length >= 20 && fiveMinPlan.length <= 36);
+  assert.equal(fiveMinPlan[0].startSec, 0);
+  assert.equal(fiveMinPlan[fiveMinPlan.length - 1].endSec, 300);
+  assert.ok(fiveMinPlan[1].startSec < fiveMinPlan[0].endSec);
+
+  const mediumPlan = planAudioChunks(10 * 60); // 10 min -> distributed 14s windows across full timeline
   assert.ok(mediumPlan.length >= 16 && mediumPlan.length <= 36);
   assert.equal(mediumPlan[0].startSec, 0);
   assert.equal(mediumPlan[mediumPlan.length - 1].endSec, 600);
-  // Check overlap exists between adjacent medium windows
-  assert.ok(mediumPlan[1].startSec < mediumPlan[0].endSec);
 
   const twoHourPlan = planAudioChunks(120 * 60); // 2 hours
   assert.ok(twoHourPlan.length >= 24 && twoHourPlan.length <= 36);
   assert.equal(twoHourPlan[0].startSec, 0);
   assert.ok(twoHourPlan[twoHourPlan.length - 1].endSec >= 119 * 60);
-  // Every window at 12kHz mono 16-bit WAV is strictly <= 550 KB
+  // Every window at 16kHz mono 16-bit WAV is strictly <= 480 KB (ACRCloud optimal + proxy safe)
   for (const w of twoHourPlan) {
-    assert.ok((w.endSec - w.startSec) * 12000 * 2 + 44 < 560 * 1024);
+    assert.ok((w.endSec - w.startSec) * 16000 * 2 + 44 <= MAX_VERCEL_SAFE_CHUNK_BYTES);
   }
 });
 
@@ -56,15 +60,26 @@ test('planByteSliceChunks slices 130 MB DJ set into ~35 dense <= 480 KB proxy-sa
   assert.ok(slices[slices.length - 1].endSec >= 4150);
 });
 
-test('alignMp3FrameOffset locates valid MPEG sync header and normalizeAudioMimeType fixes browser quirks', () => {
-  const bytes = new Uint8Array(64);
+test('alignMp3FrameOffset skips false sync bytes and locks onto consecutive MPEG frames', () => {
+  // False sync byte at index 10, followed by two consecutive valid MPEG-1 Layer III 128kbps 44.1kHz frames
+  // Frame length = Math.floor((144 * 128000) / 44100) + 0 = 417 bytes
+  const bytes = new Uint8Array(1000);
   bytes.fill(0x11);
-  // Place a valid MPEG-1 Layer 3 128kbps 44.1kHz frame sync header at index 23: FF FB 90 00
-  bytes[23] = 0xff;
-  bytes[24] = 0xfb;
-  bytes[25] = 0x90;
-  bytes[26] = 0x00;
-  assert.equal(alignMp3FrameOffset(bytes), 23);
+  // False isolated sync hit at offset 10
+  bytes[10] = 0xff;
+  bytes[11] = 0xfb;
+  bytes[12] = 0x90;
+  bytes[13] = 0x00;
+  // Real consecutive frames starting at offset 80 and 80 + 417 = 497
+  bytes[80] = 0xff;
+  bytes[81] = 0xfb;
+  bytes[82] = 0x90;
+  bytes[83] = 0x00;
+  bytes[497] = 0xff;
+  bytes[498] = 0xfb;
+  bytes[499] = 0x90;
+  bytes[500] = 0x00;
+  assert.equal(alignMp3FrameOffset(bytes), 80);
 
   assert.equal(normalizeAudioMimeType('audio/mp3', 'set.mp3'), 'audio/mpeg');
   assert.equal(normalizeAudioMimeType('audio/x-m4a', 'set.m4a'), 'audio/mp4');

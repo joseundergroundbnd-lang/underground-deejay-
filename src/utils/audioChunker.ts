@@ -57,9 +57,9 @@ export interface WavHeaderInfo {
   durationSec: number;
 }
 
-const TARGET_ANALYSIS_SAMPLE_RATE = 12000;
-// Strictly <= 480 KB (~15-20s of 192-256 kbps MP3 or 20s 12kHz mono WAV):
-// optimal window for ACRCloud/AudD acoustic fingerprinting AND strictly under 1 MB reverse-proxy limits
+const TARGET_ANALYSIS_SAMPLE_RATE = 16000;
+// Strictly <= 480 KB (~14s of 16kHz mono WAV = 448 KB, or ~15-20s of 192-256 kbps MP3):
+// ACRCloud/AudD gold-standard 16kHz PCM rate AND strictly under 1 MB reverse-proxy limits
 // so 130 MB - 2 GB sessions never hit "Failed to fetch".
 export const MAX_VERCEL_SAFE_CHUNK_BYTES = 480 * 1024;
 
@@ -112,31 +112,61 @@ export function normalizeAudioMimeType(mimeType: string | undefined, fileName: s
   }
 }
 
+const MPEG1_L3_BITRATES = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+const MPEG2_L3_BITRATES = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+const MPEG1_SAMPLE_RATES = [44100, 48000, 32000, 0];
+const MPEG2_SAMPLE_RATES = [22050, 24000, 16000, 0];
+
+function parseMp3FrameLength(bytes: Uint8Array, pos: number): number | null {
+  if (pos + 4 > bytes.byteLength) return null;
+  if (bytes[pos] !== 0xff || (bytes[pos + 1] & 0xe0) !== 0xe0) return null;
+  const versionBits = (bytes[pos + 1] >> 3) & 0x03; // 3 = MPEG1, 2 = MPEG2
+  const layerBits = (bytes[pos + 1] >> 1) & 0x03; // 1 = Layer III
+  const bitrateIdx = (bytes[pos + 2] >> 4) & 0x0f;
+  const sampleRateIdx = (bytes[pos + 2] >> 2) & 0x03;
+  const padding = (bytes[pos + 2] >> 1) & 0x01;
+
+  if (versionBits === 0x01 || layerBits === 0x00 || bitrateIdx === 0x00 || bitrateIdx === 0x0f || sampleRateIdx === 0x03) {
+    return null;
+  }
+
+  // Exact Layer III frame size validation (prevents landing on false 0xFF 0xE0 payload bytes!)
+  if (layerBits === 0x01) {
+    const isMpeg1 = versionBits === 0x03;
+    const kbps = isMpeg1 ? MPEG1_L3_BITRATES[bitrateIdx] : MPEG2_L3_BITRATES[bitrateIdx];
+    const sr = isMpeg1 ? MPEG1_SAMPLE_RATES[sampleRateIdx] : MPEG2_SAMPLE_RATES[sampleRateIdx];
+    if (!kbps || !sr) return null;
+    const coeff = isMpeg1 ? 144000 : 72000;
+    const frameLen = Math.floor((coeff * kbps) / sr) + padding;
+    return frameLen >= 24 && frameLen <= 2880 ? frameLen : null;
+  }
+
+  return 0; // Non-L3 valid MPEG header
+}
+
 /**
- * Finds the first valid MPEG Layer-3/2/1 frame sync header in a sliced MP3 buffer
- * so raw byte-sliced chunks from huge (130 MB - 2 GB) MP3 sets decode cleanly.
+ * Finds the first verified MPEG Layer-3/2/1 frame sync header in a sliced MP3 buffer
+ * by confirming TWO consecutive valid MPEG frames whenever buffer length permits.
+ * This ensures raw byte-sliced chunks from huge (130 MB - 2 GB) MP3 sets decode cleanly in ACRCloud/AudD.
  */
 export function alignMp3FrameOffset(bytes: Uint8Array): number {
-  const limit = Math.min(bytes.byteLength - 4, 16 * 1024);
+  const limit = Math.min(bytes.byteLength - 4, 24 * 1024);
+  let firstSingleMatch = -1;
+
   for (let i = 0; i < limit; i++) {
-    if (bytes[i] === 0xff && (bytes[i + 1] & 0xe0) === 0xe0) {
-      const versionBits = (bytes[i + 1] >> 3) & 0x03;
-      const layerBits = (bytes[i + 1] >> 1) & 0x03;
-      const bitrateIdx = (bytes[i + 2] >> 4) & 0x0f;
-      const sampleRateIdx = (bytes[i + 2] >> 2) & 0x03;
-      // Reject reserved MPEG version (01), reserved layer (00), free/bad bitrate (0000/1111), reserved sample rate (11)
-      if (
-        versionBits !== 0x01 &&
-        layerBits !== 0x00 &&
-        bitrateIdx !== 0x00 &&
-        bitrateIdx !== 0x0f &&
-        sampleRateIdx !== 0x03
-      ) {
-        return i;
+    const frameLen = parseMp3FrameLength(bytes, i);
+    if (frameLen === null) continue;
+    if (firstSingleMatch === -1) firstSingleMatch = i;
+
+    if (frameLen > 0 && i + frameLen + 4 <= bytes.byteLength) {
+      const nextLen = parseMp3FrameLength(bytes, i + frameLen);
+      if (nextLen !== null) {
+        return i; // Confirmed 2 consecutive real MPEG frames!
       }
     }
   }
-  return 0;
+
+  return firstSingleMatch >= 0 ? firstSingleMatch : 0;
 }
 
 /**
@@ -176,11 +206,11 @@ export function planAudioChunks(
     return [{ index: 0, startSec: 0, endSec: safeDuration }];
   }
 
-  // Up to 15 minutes: contiguous overlapping 22s windows (~528 KB each at 12kHz mono WAV)
+  // Up to 15 minutes: contiguous overlapping 14s windows (~448 KB each at 16kHz mono WAV, ACRCloud optimal!)
   // Only use contiguous mode if it fits within maxChunks; otherwise distribute evenly to reach safeDuration
-  const windowSec = Math.min(options?.windowSec ?? 22, 22);
-  const overlapSec = Math.min(options?.overlapSec ?? 3, Math.floor(windowSec / 3));
-  const step = Math.max(10, windowSec - overlapSec);
+  const windowSec = Math.min(options?.windowSec ?? 14, 15);
+  const overlapSec = Math.min(options?.overlapSec ?? 2, Math.floor(windowSec / 3));
+  const step = Math.max(8, windowSec - overlapSec);
   const neededContiguous = Math.ceil(Math.max(1, safeDuration - windowSec) / step) + 1;
 
   if (safeDuration <= 15 * 60 && neededContiguous <= maxChunks) {
@@ -196,7 +226,7 @@ export function planAudioChunks(
     return plans;
   }
 
-  // Medium/Long DJ sets: distribute 20s windows (~480 KB each) evenly across the full timeline up to safeDuration
+  // Medium/Long DJ sets: distribute 14s windows (~448 KB each at 16kHz mono WAV) evenly across the full timeline up to safeDuration
   const targetCount = Math.min(
     maxChunks,
     Math.max(16, Math.ceil(safeDuration / (safeDuration <= 15 * 60 ? 25 : 120)))

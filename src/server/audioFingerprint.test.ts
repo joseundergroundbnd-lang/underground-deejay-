@@ -21,6 +21,11 @@ test('parseAcrCloudResponse extracts verified artist, title, label, year, and di
     metadata: {
       music: [
         {
+          title: 'Subzero (Low Score Bootleg)',
+          artists: [{ name: 'Unknown' }],
+          score: 62,
+        },
+        {
           title: 'Subzero',
           artists: [{ name: 'Ben Klock' }],
           label: 'Ostgut Ton',
