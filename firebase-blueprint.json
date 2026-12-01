@@ -1,0 +1,172 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Registered DJ member profile authenticated with Google Sign-In. Strictly private to the owner and verified admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Google account display name."
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 200,
+          "format": "email",
+          "description": "Verified Google account email address (PII)."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional Google profile avatar URL."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["member"],
+          "description": "Immutable standard member role assigned on self-registration."
+        },
+        "savedSessionsCount": {
+          "type": "integer",
+          "description": "Number of DJ sessions saved by this user."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of first Google registration."
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of most recent sign-in."
+        }
+      },
+      "required": ["uid", "displayName", "email", "role", "savedSessionsCount", "createdAt", "lastLoginAt"]
+    },
+    "SavedSession": {
+      "title": "SavedSession",
+      "description": "A tracked DJ session and its extracted tracklist saved to Firestore by an authenticated Google user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique session document identifier."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user who saved the session."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Session title."
+        },
+        "djName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "DJ or artist name."
+        },
+        "venue": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Club, festival, radio show, or local recording label."
+        },
+        "platform": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Source platform (YouTube, SoundCloud, Mixcloud, Audio Local, etc.)."
+        },
+        "sourceUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Original URL or local audio filename."
+        },
+        "duration": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Formatted session duration (e.g. 58:12)."
+        },
+        "avgBpm": {
+          "type": "number",
+          "description": "Average BPM across extracted tracks."
+        },
+        "dominantKey": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Dominant Camelot key of the set (e.g. 8A)."
+        },
+        "trackCount": {
+          "type": "integer",
+          "description": "Total number of extracted tracks."
+        },
+        "tracks": {
+          "type": "array",
+          "description": "Bounded native list (max 120 items) of tracked songs with timestamp, artist, title, BPM, and key."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when session was saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last session update."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "djName",
+        "venue",
+        "platform",
+        "sourceUrl",
+        "duration",
+        "avgBpm",
+        "dominantKey",
+        "trackCount",
+        "tracks",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Server-provisioned RBAC marker for elevated administrators.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        }
+      },
+      "required": ["uid"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private Google-authenticated DJ profiles. Readable only by owner or verified admin."
+    },
+    "/saved_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/SavedSession" },
+      "description": "Saved tracked DJ sessions owned by individual users. List queries restricted to ownerId == request.auth.uid or verified admin."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Read-only admin registry evaluated internally by Firestore rules."
+    }
+  }
+}

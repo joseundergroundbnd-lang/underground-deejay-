@@ -421,19 +421,17 @@ async function generateWithFallback(
   prompt: string,
   useSearchGrounding: boolean
 ) {
-  // Primary: gemini-4-hydrogen & gemini-3.1-flash-lite (AI Studio) + gemini-2.5-flash (public Vercel API keys)
+  // Active Gemini models per SDK specification (no deprecated 2.5 models)
   const attempts: ModelAttempt[] = useSearchGrounding
     ? [
         { model: 'gemini-4-hydrogen', withSearch: true, thinkingLevel: ThinkingLevel.LOW },
         { model: 'gemini-3.1-flash-lite', withSearch: true, thinkingLevel: ThinkingLevel.MINIMAL },
-        { model: 'gemini-2.5-flash', withSearch: true },
         { model: 'gemini-4-hydrogen', withSearch: false, thinkingLevel: ThinkingLevel.LOW },
-        { model: 'gemini-2.5-flash', withSearch: false },
+        { model: 'gemini-3.1-flash-lite', withSearch: false, thinkingLevel: ThinkingLevel.MINIMAL },
       ]
     : [
         { model: 'gemini-4-hydrogen', withSearch: false, thinkingLevel: ThinkingLevel.LOW },
         { model: 'gemini-3.1-flash-lite', withSearch: false, thinkingLevel: ThinkingLevel.MINIMAL },
-        { model: 'gemini-2.5-flash', withSearch: false },
       ];
 
   let lastErr: unknown = null;
@@ -492,11 +490,12 @@ async function generateAudioWithFallback(
   }> = [
     { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, useSchema: true },
     { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, useSchema: true },
-    { model: 'gemini-2.5-flash', useSchema: true },
-    { model: 'gemini-2.5-flash', useSchema: false },
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, useSchema: false },
+    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, useSchema: false },
   ];
 
   let lastErr: unknown = null;
+  let quotaErr: unknown = null;
 
   for (const candidate of audioModels) {
     try {
@@ -533,6 +532,10 @@ async function generateAudioWithFallback(
       });
     } catch (err) {
       lastErr = err;
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (msg.includes('429') || msg.includes('resource_exhausted') || msg.includes('quota')) {
+        quotaErr = err;
+      }
       if (!isRetryableModelError(err)) {
         throw err;
       }
@@ -540,7 +543,7 @@ async function generateAudioWithFallback(
     }
   }
 
-  throw lastErr || new Error('El motor de audio no devolvió resultados.');
+  throw quotaErr || lastErr || new Error('El motor de audio no devolvió resultados.');
 }
 
 const upload = multer({
@@ -1036,6 +1039,112 @@ export function createApiApp(): express.Express {
     } catch (err) {
       const friendly = formatFriendlyApiError(err);
       console.error('Error in /api/analyze-audio:', err);
+      return res.status(friendly.status).json({ error: friendly.message });
+    }
+  });
+
+  app.post('/api/tutorial-voice', async (req, res) => {
+    try {
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      const style =
+        typeof req.body?.style === 'string' && req.body.style.trim()
+          ? req.body.style.trim()
+          : 'Energetic Spanish FM electronic music radio DJ host, warm, charismatic, exciting club broadcast tone, clear Spanish pronunciation';
+      const voiceName =
+        typeof req.body?.voiceName === 'string' &&
+        ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'].includes(req.body.voiceName)
+          ? req.body.voiceName
+          : 'Fenrir';
+
+      if (!text || text.length > 4000) {
+        return res.status(400).json({ error: 'Texto de locución inválido (1-4000 caracteres).' });
+      }
+
+      const apiKey = process.env.GEMINI_API_KEY?.trim();
+      if (!apiKey) {
+        return res.status(500).json({ error: 'Falta GEMINI_API_KEY en el servidor.' });
+      }
+      const ai = new GoogleGenAI({
+        apiKey,
+        apiVersion: 'v1beta',
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+      const ttsAttempts: { model: string; withMetadata: boolean }[] = [
+        { model: 'gemini-3.8-flash-lite-tts', withMetadata: true },
+        { model: 'gemini-3.8-flash-tts', withMetadata: true },
+        { model: 'gemini-3.8-flash-lite-tts', withMetadata: false },
+        { model: 'gemini-3.8-flash-tts', withMetadata: false },
+      ];
+      let lastErr: unknown = null;
+
+      for (const attempt of ttsAttempts) {
+        try {
+          const part: Record<string, unknown> = attempt.withMetadata
+            ? { text, speechMetadata: { style } }
+            : { text: `Habla con voz de locutor profesional de radio de música electrónica en español, con energía y claridad: ${text}` };
+
+          const response = await ai.models.generateContent({
+            model: attempt.model,
+            contents: [
+              {
+                role: 'user',
+                parts: [part],
+              },
+            ] as Parameters<typeof ai.models.generateContent>[0]['contents'],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
+              },
+            },
+          });
+
+          const base64Audio =
+            response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+          if (base64Audio) {
+            const rawBuf = Buffer.from(base64Audio, 'base64');
+            const mime = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.mimeType || '';
+            let wavBuffer = rawBuf;
+            // If raw PCM (no RIFF header), wrap with 24kHz 16-bit mono WAV header
+            if (rawBuf.length > 4 && rawBuf.toString('ascii', 0, 4) !== 'RIFF') {
+              const rateMatch = mime.match(/rate=(\d+)/i);
+              const sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
+              const header = Buffer.alloc(44);
+              header.write('RIFF', 0);
+              header.writeUInt32LE(36 + rawBuf.length, 4);
+              header.write('WAVE', 8);
+              header.write('fmt ', 12);
+              header.writeUInt32LE(16, 16);
+              header.writeUInt16LE(1, 20);
+              header.writeUInt16LE(1, 22);
+              header.writeUInt32LE(sampleRate, 24);
+              header.writeUInt32LE(sampleRate * 2, 28);
+              header.writeUInt16LE(2, 32);
+              header.writeUInt16LE(16, 34);
+              header.write('data', 36);
+              header.writeUInt32LE(rawBuf.length, 40);
+              wavBuffer = Buffer.concat([header, rawBuf]);
+            }
+            res.setHeader('Content-Type', 'audio/wav');
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            return res.send(wavBuffer);
+          }
+        } catch (err) {
+          console.error(`TTS attempt failed (${attempt.model}, meta=${attempt.withMetadata}):`, err instanceof Error ? err.message : err);
+          lastErr = err;
+        }
+      }
+
+      const friendly = formatFriendlyApiError(lastErr || new Error('No se pudo generar la locución.'));
+      return res.status(friendly.status).json({ error: friendly.message, detail: lastErr instanceof Error ? lastErr.message.slice(0, 200) : undefined });
+    } catch (err) {
+      const friendly = formatFriendlyApiError(err);
       return res.status(friendly.status).json({ error: friendly.message });
     }
   });

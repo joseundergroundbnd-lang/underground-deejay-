@@ -2,11 +2,13 @@ import React, { useMemo, useState } from 'react';
 import {
   Bookmark,
   Check,
+  Cloud,
   Copy,
   Download,
   ExternalLink,
   GraduationCap,
   GripVertical,
+  Loader2,
   Search,
 } from 'lucide-react';
 import type { DeckId, MixSession, TrackItem } from '../types/dj';
@@ -26,6 +28,9 @@ interface TracklistTableProps {
   onLoadTrack: (deckId: DeckId, track: TrackItem) => void;
   onPracticeTransition: (trackA: TrackItem, trackB: TrackItem) => void;
   onToggleSaveTrack: (track: TrackItem) => void;
+  onSaveSessionToCloud?: () => void;
+  isSavingCloud?: boolean;
+  isCloudLoggedIn?: boolean;
 }
 
 export const TracklistTable: React.FC<TracklistTableProps> = ({
@@ -37,6 +42,9 @@ export const TracklistTable: React.FC<TracklistTableProps> = ({
   onLoadTrack,
   onPracticeTransition,
   onToggleSaveTrack,
+  onSaveSessionToCloud,
+  isSavingCloud = false,
+  isCloudLoggedIn = false,
 }) => {
   const [query, setQuery] = useState('');
   const [onlyHarmonic, setOnlyHarmonic] = useState(false);
@@ -188,6 +196,28 @@ export const TracklistTable: React.FC<TracklistTableProps> = ({
               </>
             )}
           </button>
+
+          {/* Save Tracked Session to Google Cloud */}
+          {onSaveSessionToCloud && (
+            <button
+              type="button"
+              disabled={isSavingCloud}
+              data-testid="tracklist-save-cloud-btn"
+              onClick={onSaveSessionToCloud}
+              className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#CCFF00] px-3.5 py-1.5 text-xs font-bold text-[#121218] shadow-[0_0_14px_rgba(204,255,0,0.25)] transition-colors hover:bg-[#DCFF4D] disabled:opacity-60"
+            >
+              {isSavingCloud ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {isSavingCloud
+                ? 'Guardando…'
+                : isCloudLoggedIn
+                  ? 'Guardar en mi nube'
+                  : 'Guardar con Google'}
+            </button>
+          )}
         </div>
       </div>
 

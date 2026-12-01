@@ -1,6 +1,15 @@
 import React from 'react';
-import { Maximize2, Upload } from 'lucide-react';
+import {
+  Cloud,
+  Crown,
+  FileText,
+  LogIn,
+  Maximize2,
+  PlayCircle,
+  Upload,
+} from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton';
+import { useAuth } from '../contexts/AuthContext';
 
 interface HeaderProps {
   activeSection: string;
@@ -8,6 +17,8 @@ interface HeaderProps {
   onNavigate: (sectionId: string) => void;
   onOpenUpload: () => void;
   onOpenHorizontalBooth: () => void;
+  onOpenTutorialModal: () => void;
+  onOpenAccountModal: (tab?: 'saved' | 'admin') => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -16,7 +27,11 @@ export const Header: React.FC<HeaderProps> = ({
   onNavigate,
   onOpenUpload,
   onOpenHorizontalBooth,
+  onOpenTutorialModal,
+  onOpenAccountModal,
 }) => {
+  const { user, isAdmin, savedSessions, adminStats } = useAuth();
+
   const navLinks = [
     { id: 'analizador', label: 'Analizador' },
     { id: 'cabina', label: 'Cabina DJ' },
@@ -26,7 +41,7 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <header className="sticky top-0 z-40 border-b border-[#9D4EDD]/25 bg-[#121218]/94 backdrop-blur-md">
-      <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-2 px-3 py-2 sm:px-6 md:gap-6 lg:px-8">
+      <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-2 px-3 py-2 sm:px-6 md:gap-4 lg:px-8">
         {/* Zone 1: Prominent Neon Underground Emblem + Underground DJ Community Brand */}
         <a
           href="#analizador"
@@ -59,7 +74,7 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Zone 2: Clean single-line navigation links */}
         <nav
           aria-label="Navegación principal"
-          className="hidden items-center gap-6 text-sm font-medium text-neutral-400 md:flex"
+          className="hidden items-center gap-5 text-sm font-medium text-neutral-400 xl:flex"
         >
           {navLinks.map((link) => {
             const isActive = activeSection === link.id;
@@ -83,18 +98,96 @@ export const Header: React.FC<HeaderProps> = ({
           })}
         </nav>
 
-        {/* Zone 3: Quick Horizontal Booth + PWA Install + Upload */}
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        {/* Zone 3: Vídeo Tutorial, Guía PDF, Google Account / Admin Counter, Horizontal, PWA, Upload */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="header-video-tutorial-btn"
+            onClick={onOpenTutorialModal}
+            title="Ver vídeo tutorial con voz de locutor"
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border border-[#CCFF00]/45 bg-[#1B1B24] px-2.5 py-1.5 text-xs font-semibold text-white transition-colors hover:border-[#CCFF00] hover:bg-[#CCFF00]/15"
+          >
+            <PlayCircle className="h-3.5 w-3.5 text-[#CCFF00]" aria-hidden="true" />
+            <span className="hidden md:inline">Vídeo Tutorial</span>
+            <span className="md:hidden">Vídeo</span>
+          </button>
+
+          <a
+            href="/downloads/underground-dj-guia.pdf"
+            download="Underground-DJ-Guia-Oficial.pdf"
+            target="_blank"
+            rel="noopener noreferrer"
+            data-testid="header-pdf-guide-btn"
+            title="Descargar guía explicativa en PDF"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[#9D4EDD]/45 bg-[#1B1B24] px-2.5 py-1.5 text-xs font-semibold text-neutral-100 transition-colors hover:border-[#C084FC] hover:bg-[#9D4EDD]/20 hover:text-white"
+          >
+            <FileText className="h-3.5 w-3.5 text-[#C084FC]" aria-hidden="true" />
+            <span className="hidden lg:inline">Guía PDF</span>
+            <span className="lg:hidden">PDF</span>
+          </a>
+
+          {isAdmin && (
+            <button
+              type="button"
+              data-testid="header-admin-users-btn"
+              onClick={() => onOpenAccountModal('admin')}
+              title="Ver cuántos usuarios registrados tienen la app"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border border-[#CCFF00]/70 bg-[#241738] px-2.5 py-1.5 text-xs font-bold text-[#CCFF00] transition-colors hover:bg-[#9D4EDD]/35"
+            >
+              <Crown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{adminStats?.totalUsers ?? 1} DJs</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="header-google-account-btn"
+            onClick={() => onOpenAccountModal('saved')}
+            title={
+              user
+                ? 'Ver mis trackeos guardados en la nube'
+                : 'Inicia sesión con Google para guardar tus trackeos'
+            }
+            className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+              user
+                ? 'border-[#9D4EDD]/60 bg-[#232330] text-white hover:border-[#CCFF00]'
+                : 'border-white/20 bg-[#1B1B24] text-neutral-100 hover:border-[#CCFF00] hover:text-[#CCFF00]'
+            }`}
+          >
+            {user ? (
+              <>
+                {user.photoURL ? (
+                  <img
+                    src={user.photoURL}
+                    alt={user.displayName || 'DJ'}
+                    referrerPolicy="no-referrer"
+                    className="h-4 w-4 rounded-full object-cover"
+                  />
+                ) : (
+                  <Cloud className="h-3.5 w-3.5 text-[#CCFF00]" aria-hidden="true" />
+                )}
+                <span className="hidden sm:inline">
+                  Trackeos ({savedSessions.length})
+                </span>
+              </>
+            ) : (
+              <>
+                <LogIn className="h-3.5 w-3.5 text-[#CCFF00]" aria-hidden="true" />
+                <span className="hidden sm:inline">Entrar Google</span>
+                <span className="sm:hidden">Google</span>
+              </>
+            )}
+          </button>
+
           <button
             type="button"
             data-testid="header-horizontal-booth-btn"
             onClick={onOpenHorizontalBooth}
             title="Abrir cabina DJ en pantalla completa horizontal"
-            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border border-[#9D4EDD]/45 bg-[#1B1B24] px-2.5 py-1.5 text-xs font-semibold text-neutral-100 transition-colors hover:border-[#C084FC] hover:bg-[#9D4EDD]/20 hover:text-white sm:px-3"
+            className="hidden shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border border-[#9D4EDD]/45 bg-[#1B1B24] px-2.5 py-1.5 text-xs font-semibold text-neutral-100 transition-colors hover:border-[#C084FC] hover:bg-[#9D4EDD]/20 hover:text-white sm:inline-flex"
           >
             <Maximize2 className="h-3.5 w-3.5 text-[#C084FC]" aria-hidden="true" />
-            <span className="hidden lg:inline">Cabina Horizontal</span>
-            <span className="lg:hidden">Horizontal</span>
+            <span className="hidden 2xl:inline">Horizontal</span>
           </button>
 
           <PWAInstallButton />
@@ -102,11 +195,11 @@ export const Header: React.FC<HeaderProps> = ({
           <button
             type="button"
             onClick={onOpenUpload}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full bg-[#CCFF00] px-3 py-1.5 text-xs font-bold text-[#121218] shadow-[0_0_16px_rgba(204,255,0,0.28)] transition-transform duration-150 hover:bg-[#DCFF4D] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#CCFF00] sm:px-4"
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full bg-[#CCFF00] px-3 py-1.5 text-xs font-bold text-[#121218] shadow-[0_0_16px_rgba(204,255,0,0.28)] transition-transform duration-150 hover:bg-[#DCFF4D] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#CCFF00]"
           >
             <Upload className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline">Subir sesión</span>
-            <span className="sm:hidden">Subir</span>
+            <span className="hidden md:inline">Subir sesión</span>
+            <span className="md:hidden">Subir</span>
           </button>
         </div>
       </div>

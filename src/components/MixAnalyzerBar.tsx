@@ -1,11 +1,14 @@
 import React, { useRef, useState } from 'react';
 import {
   AlertCircle,
+  BookmarkCheck,
   ExternalLink,
   FileAudio,
+  FileText,
   Link2,
   Loader2,
   Music2,
+  PlayCircle,
   Upload,
 } from 'lucide-react';
 import type { MixSession } from '../types/dj';
@@ -31,6 +34,9 @@ interface MixAnalyzerBarProps {
   onCancelAnalysis?: () => void;
   onSelectDemoSession: (session: MixSession) => void;
   onClearError: () => void;
+  onOpenTutorialModal?: () => void;
+  onSaveSessionToCloud?: () => void;
+  isSavingCloud?: boolean;
 }
 
 export const MixAnalyzerBar: React.FC<MixAnalyzerBarProps> = ({
@@ -46,6 +52,9 @@ export const MixAnalyzerBar: React.FC<MixAnalyzerBarProps> = ({
   onCancelAnalysis,
   onSelectDemoSession,
   onClearError,
+  onOpenTutorialModal,
+  onSaveSessionToCloud,
+  isSavingCloud = false,
 }) => {
   const [urlInput, setUrlInput] = useState('');
   const [contextInput, setContextInput] = useState('');
@@ -106,11 +115,53 @@ export const MixAnalyzerBar: React.FC<MixAnalyzerBarProps> = ({
             sesión en audio sin límite de megas— para sacar cada tema y practicar la mezcla paso a paso.
           </p>
 
+          {/* Direct Tutorial Video + PDF Guide + Google Save Action Strip */}
+          <div className="mt-3.5 flex flex-wrap items-center gap-2">
+            {onOpenTutorialModal && (
+              <button
+                type="button"
+                data-testid="hero-video-tutorial-btn"
+                onClick={onOpenTutorialModal}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-[#CCFF00]/65 bg-[#CCFF00]/12 px-3.5 py-1.5 text-xs font-bold text-[#CCFF00] transition-colors hover:bg-[#CCFF00]/22"
+              >
+                <PlayCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                Ver Vídeo Tutorial (Radio)
+              </button>
+            )}
+            <a
+              href="/downloads/underground-dj-guia.pdf"
+              download="Underground-DJ-Guia-Oficial.pdf"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="hero-pdf-guide-btn"
+              className="inline-flex items-center gap-2 rounded-full border border-[#9D4EDD]/65 bg-[#9D4EDD]/15 px-3.5 py-1.5 text-xs font-bold text-[#E9D5FF] transition-colors hover:bg-[#9D4EDD]/30 hover:text-white"
+            >
+              <FileText className="h-3.5 w-3.5 text-[#CCFF00]" aria-hidden="true" />
+              Descargar Guía PDF
+            </a>
+            {onSaveSessionToCloud && (
+              <button
+                type="button"
+                disabled={isSavingCloud}
+                data-testid="hero-save-google-btn"
+                onClick={onSaveSessionToCloud}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-full border border-white/15 bg-[#1B1B24] px-3.5 py-1.5 text-xs font-semibold text-neutral-200 transition-colors hover:border-[#CCFF00]/60 hover:text-[#CCFF00] disabled:opacity-60"
+              >
+                {isSavingCloud ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#CCFF00]" aria-hidden="true" />
+                ) : (
+                  <BookmarkCheck className="h-3.5 w-3.5 text-[#C084FC]" aria-hidden="true" />
+                )}
+                Guardar Trackeo (Google)
+              </button>
+            )}
+          </div>
+
           {/* Interactive Mode Switcher */}
           <div
             role="tablist"
             aria-label="Modo de entrada de sesión"
-            className="mt-5 inline-flex rounded-full border border-[#9D4EDD]/30 bg-[#1B1B24] p-1"
+            className="mt-4 inline-flex rounded-full border border-[#9D4EDD]/30 bg-[#1B1B24] p-1"
           >
             <button
               type="button"

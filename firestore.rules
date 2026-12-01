@@ -1,0 +1,218 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net — default deny everything unless explicitly matched below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // === Global Hardened Primitives ===
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    // Zero-DB-read verified admin check (safe for allow list rules)
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'joseundergroundbnd@gmail.com';
+    }
+
+    // Full admin check for single-document operations
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // === Validation Blueprints (Synced verbatim with firebase-blueprint.json) ===
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'role',
+          'savedSessionsCount',
+          'createdAt',
+          'lastLoginAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'role',
+          'savedSessionsCount',
+          'createdAt',
+          'lastLoginAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500)) &&
+        data.role is string && data.role == 'member' &&
+        data.savedSessionsCount is int && data.savedSessionsCount >= 0 && data.savedSessionsCount <= 500 &&
+        data.createdAt is timestamp &&
+        data.lastLoginAt is timestamp;
+    }
+
+    function isValidSavedSession(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'title',
+          'djName',
+          'venue',
+          'platform',
+          'sourceUrl',
+          'duration',
+          'avgBpm',
+          'dominantKey',
+          'trackCount',
+          'tracks',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'title',
+          'djName',
+          'venue',
+          'platform',
+          'sourceUrl',
+          'duration',
+          'avgBpm',
+          'dominantKey',
+          'trackCount',
+          'tracks',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.djName is string && data.djName.size() >= 1 && data.djName.size() <= 120 &&
+        data.venue is string && data.venue.size() <= 120 &&
+        data.platform is string && data.platform.size() >= 1 && data.platform.size() <= 60 &&
+        data.sourceUrl is string && data.sourceUrl.size() <= 500 &&
+        data.duration is string && data.duration.size() >= 1 && data.duration.size() <= 32 &&
+        data.avgBpm is number && data.avgBpm >= 0 && data.avgBpm <= 300 &&
+        data.dominantKey is string && data.dominantKey.size() <= 20 &&
+        data.trackCount is int && data.trackCount >= 0 && data.trackCount <= 120 &&
+        data.tracks is list && data.tracks.size() <= 120 &&
+        (data.tracks.size() == 0 || data.tracks[0] is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // === Collection: /admins/{adminUid} ===
+    match /admins/{adminUid} {
+      allow read, write: if false;
+    }
+
+    // === Collection: /users/{userId} (PII Isolated) ===
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        userId == request.auth.uid &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().email == request.auth.token.email &&
+        incoming().role == 'member' &&
+        incoming().savedSessionsCount == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().lastLoginAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) && (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().uid == existing().uid &&
+            incoming().email == existing().email &&
+            incoming().role == existing().role &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().lastLoginAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName',
+              'photoURL',
+              'lastLoginAt',
+              'savedSessionsCount'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // === Collection: /saved_sessions/{sessionId} ===
+    match /saved_sessions/{sessionId} {
+      allow get: if isVerifiedUser() &&
+        isValidId(sessionId) &&
+        (existing().ownerId == request.auth.uid || isAdmin());
+
+      allow list: if isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isVerifiedUser() &&
+        isValidId(sessionId) &&
+        isValidSavedSession(incoming()) &&
+        incoming().id == sessionId &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+
+      allow update: if isVerifiedUser() &&
+        isValidId(sessionId) &&
+        isValidSavedSession(incoming()) && (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid &&
+            incoming().id == existing().id &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'djName',
+              'venue',
+              'tracks',
+              'trackCount',
+              'avgBpm',
+              'dominantKey',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser() &&
+        isValidId(sessionId) &&
+        (existing().ownerId == request.auth.uid || isAdmin());
+    }
+  }
+}

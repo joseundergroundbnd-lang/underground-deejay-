@@ -27,6 +27,9 @@ import { OfflineIndicator } from './components/PWAInstallButton';
 import { SessionEnergyChart } from './components/SessionEnergyChart';
 import { TracklistTable } from './components/TracklistTable';
 import { CrateSection } from './components/CrateSection';
+import { TutorialMediaModal } from './components/TutorialMediaModal';
+import { SavedSessionsModal } from './components/SavedSessionsModal';
+import { useAuth } from './contexts/AuthContext';
 import { computeMixCueMarkers, scoreDropTiming } from './utils/mixCoach';
 import {
   blobToBase64,
@@ -968,6 +971,33 @@ export default function App() {
     [handleLoadTrackToDeck, showNotice]
   );
 
+  const { user, saveSession } = useAuth();
+  const [isTutorialModalOpen, setIsTutorialModalOpen] = useState(false);
+  const [accountModalState, setAccountModalState] = useState<{
+    open: boolean;
+    tab: 'saved' | 'admin';
+  }>({ open: false, tab: 'saved' });
+  const [isSavingCloud, setIsSavingCloud] = useState(false);
+
+  const handleSaveCurrentSessionToCloud = useCallback(async () => {
+    if (!user) {
+      setAccountModalState({ open: true, tab: 'saved' });
+      showNotice('Regístrate o entra con Google para guardar tus trackeos en la nube.');
+      return;
+    }
+    setIsSavingCloud(true);
+    try {
+      const savedId = await saveSession(activeSession);
+      if (savedId) {
+        showNotice(`¡Trackeo "${activeSession.title}" guardado en tu cuenta Google!`);
+      }
+    } catch {
+      showNotice('No se pudo guardar el trackeo en la nube. Inténtalo de nuevo.');
+    } finally {
+      setIsSavingCloud(false);
+    }
+  }, [activeSession, saveSession, showNotice, user]);
+
   const handleNavigate = (sectionId: string) => {
     setActiveSection(sectionId);
     const el = document.getElementById(sectionId);
@@ -987,6 +1017,8 @@ export default function App() {
           handleNavigate('analizador');
         }}
         onOpenHorizontalBooth={() => setIsHorizontalBoothOpen(true)}
+        onOpenTutorialModal={() => setIsTutorialModalOpen(true)}
+        onOpenAccountModal={(tab = 'saved') => setAccountModalState({ open: true, tab })}
       />
 
       <main>
@@ -1004,6 +1036,9 @@ export default function App() {
           onCancelAnalysis={handleCancelAnalysis}
           onSelectDemoSession={(demo) => applySession(demo)}
           onClearError={() => setAnalyzeError(null)}
+          onOpenTutorialModal={() => setIsTutorialModalOpen(true)}
+          onSaveSessionToCloud={() => void handleSaveCurrentSessionToCloud()}
+          isSavingCloud={isSavingCloud}
         />
 
         <div className="mx-auto max-w-[1440px] space-y-6 px-4 py-5 sm:px-6 lg:px-8">
@@ -1148,6 +1183,9 @@ export default function App() {
             onLoadTrack={(deckId, track) => void handleLoadTrackToDeck(deckId, track)}
             onPracticeTransition={(a, b) => void handlePracticeTransition(a, b)}
             onToggleSaveTrack={handleToggleSaveTrack}
+            onSaveSessionToCloud={() => void handleSaveCurrentSessionToCloud()}
+            isSavingCloud={isSavingCloud}
+            isCloudLoggedIn={Boolean(user)}
           />
 
           {/* Saved Crate & Session History */}
@@ -1221,6 +1259,22 @@ export default function App() {
         onUpdateMixer={handleUpdateMixer}
         onLoadTrack={(id, track) => void handleLoadTrackToDeck(id, track)}
         onLoadLocalAudio={(id, file) => void handleLoadLocalAudioOnDeck(id, file)}
+      />
+
+      <TutorialMediaModal
+        isOpen={isTutorialModalOpen}
+        onClose={() => setIsTutorialModalOpen(false)}
+      />
+
+      <SavedSessionsModal
+        isOpen={accountModalState.open}
+        initialTab={accountModalState.tab}
+        activeSession={activeSession}
+        onClose={() => setAccountModalState((prev) => ({ ...prev, open: false }))}
+        onLoadSession={(saved) => {
+          applySession(saved);
+          showNotice(`Sesión "${saved.title}" cargada desde tu nube Google.`);
+        }}
       />
 
       <OfflineIndicator />

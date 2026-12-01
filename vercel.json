@@ -10,7 +10,7 @@
   },
   "rewrites": [
     {
-      "source": "/((?!api/|assets/|pwa-|apple-touch-icon\\.png|manifest\\.webmanifest|sw\\.js|workbox-|registerSW\\.js|favicon\\.ico).*)",
+      "source": "/((?!api/|assets/|downloads/|pwa-|apple-touch-icon\\.png|manifest\\.webmanifest|sw\\.js|workbox-|registerSW\\.js|favicon\\.ico).*)",
       "destination": "/index.html"
     }
   ],
