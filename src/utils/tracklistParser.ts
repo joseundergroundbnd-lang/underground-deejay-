@@ -1,5 +1,5 @@
-import type { TrackItem } from '../types/dj.js';
-import { buildPlatformLinks, formatTimestamp, parseTimestampToSeconds } from './djMath.js';
+import type { TrackItem } from '../types/dj.ts';
+import { buildPlatformLinks, formatTimestamp, parseTimestampToSeconds } from './djMath.ts';
 
 export interface ParsedLineTrack {
   timestamp: string;

@@ -1,5 +1,5 @@
-import type { DeckState, MixerState, TrackItem } from '../types/dj.js';
-import { calculateEffectiveBpm, getHarmonicCompatibility } from './djMath.js';
+import type { DeckState, MixerState, TrackItem } from '../types/dj.ts';
+import { calculateEffectiveBpm, getHarmonicCompatibility } from './djMath.ts';
 
 export interface MusicalScaleInfo {
   camelot: string;

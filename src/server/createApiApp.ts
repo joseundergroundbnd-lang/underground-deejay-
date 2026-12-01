@@ -7,7 +7,7 @@ import {
   detectSocialPlatform,
   formatTimestamp,
   parseTimestampToSeconds,
-} from '../utils/djMath.js';
+} from '../utils/djMath.ts';
 import {
   extractJsonLdTracksFromHtml,
   extractYouTubeChaptersFromHtml,
@@ -15,17 +15,17 @@ import {
   hydrateParsedTracks,
   parseTracklistFromText,
   type ParsedLineTrack,
-} from '../utils/tracklistParser.js';
-import { camelotToMusicalScale } from '../utils/mixCoach.js';
+} from '../utils/tracklistParser.ts';
+import { camelotToMusicalScale } from '../utils/mixCoach.ts';
 import {
   normalizeAudioMimeType,
   type ChunkTrackCandidate,
-} from '../utils/audioChunker.js';
+} from '../utils/audioChunker.ts';
 import {
   getConfiguredFingerprintProvider,
   identifyAudioFingerprintDetailed,
-} from './audioFingerprint.js';
-import type { GroundingSource, MixSession, TrackItem } from '../types/dj.js';
+} from './audioFingerprint.ts';
+import type { GroundingSource, MixSession, TrackItem } from '../types/dj.ts';
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();

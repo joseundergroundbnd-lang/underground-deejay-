@@ -1,4 +1,4 @@
-import app from './_expressApp.js';
+import app from './_expressApp.ts';
 
 export const config = {
   api: {
