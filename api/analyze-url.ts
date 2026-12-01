@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { forwardToApi } from './_expressApp';
+import { forwardToApi } from './_expressApp.js';
 
 export const config = {
   api: {
