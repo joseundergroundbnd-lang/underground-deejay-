@@ -1,0 +1,16 @@
+node_modules/
+build/
+dist/
+dev-dist/
+coverage/
+.vercel/
+.playwright-cli/
+.aistudio/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Unused reference screenshots (keeps logo JPEGs and PWA icons tracked)
+public/assets/aistudio/*.png
+

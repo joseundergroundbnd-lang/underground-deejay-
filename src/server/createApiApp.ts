@@ -1,0 +1,1075 @@
+import 'dotenv/config';
+import express from 'express';
+import multer from 'multer';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  buildPlatformLinks,
+  detectSocialPlatform,
+  formatTimestamp,
+  parseTimestampToSeconds,
+} from '../utils/djMath';
+import {
+  extractJsonLdTracksFromHtml,
+  extractYouTubeChaptersFromHtml,
+  formatFriendlyApiError,
+  hydrateParsedTracks,
+  parseTracklistFromText,
+  type ParsedLineTrack,
+} from '../utils/tracklistParser';
+import { camelotToMusicalScale } from '../utils/mixCoach';
+import {
+  normalizeAudioMimeType,
+  type ChunkTrackCandidate,
+} from '../utils/audioChunker';
+import {
+  getConfiguredFingerprintProvider,
+  identifyAudioFingerprint,
+} from './audioFingerprint';
+import type { GroundingSource, MixSession, TrackItem } from '../types/dj';
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error(
+      'Falta la clave GEMINI_API_KEY en el servidor. Configúrala en Vercel (Settings > Environment Variables) o en Settings > Secrets para analizar sesiones con IA.'
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function extractJsonObject(raw: string): Record<string, unknown> {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) {
+    throw new Error('No se pudo interpretar el formato de respuesta del análisis.');
+  }
+  return JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
+}
+
+interface ScrapedPageMetadata {
+  title?: string;
+  author?: string;
+  description?: string;
+  durationSec?: number;
+  structuredTracks?: ParsedLineTrack[];
+  externalTracklistUrl?: string;
+}
+
+function decodeHtmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\\n/g, '\n')
+    .replace(/\\u0026/g, '&');
+}
+
+function extractMetaContent(html: string, key: string): string | undefined {
+  const re = new RegExp(
+    `<meta[^>]+(?:property|name)=["']${key}["'][^>]+content=["']([^"']+)["']`,
+    'i'
+  );
+  const m = html.match(re);
+  if (m?.[1]) return decodeHtmlEntities(m[1]).trim();
+  const reRev = new RegExp(
+    `<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${key}["']`,
+    'i'
+  );
+  const m2 = html.match(reRev);
+  return m2?.[1] ? decodeHtmlEntities(m2[1]).trim() : undefined;
+}
+
+async function fetchPublicPageMetadata(
+  url: string,
+  platform: MixSession['platform']
+): Promise<ScrapedPageMetadata> {
+  const meta: ScrapedPageMetadata = {};
+
+  // 1. Fast oEmbed lookup for YouTube / SoundCloud / Mixcloud
+  try {
+    let oembedUrl = '';
+    if (platform === 'youtube') {
+      oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
+    } else if (platform === 'soundcloud') {
+      oembedUrl = `https://soundcloud.com/oembed?url=${encodeURIComponent(url)}&format=json`;
+    } else if (platform === 'mixcloud') {
+      oembedUrl = `https://www.mixcloud.com/oembed/?url=${encodeURIComponent(url)}&format=json`;
+    }
+
+    if (oembedUrl) {
+      const resp = await fetch(oembedUrl, {
+        signal: AbortSignal.timeout(4500),
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; UndergroundCrate/1.0)' },
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as { title?: string; author_name?: string };
+        if (data.title) meta.title = data.title.trim();
+        if (data.author_name) meta.author = data.author_name.trim();
+      }
+    }
+  } catch {
+    // Non-fatal; proceed to direct HTML fetch
+  }
+
+  // 2. Direct HTML metadata & YouTube shortDescription / chapter parsing
+  try {
+    const resp = await fetch(url, {
+      signal: AbortSignal.timeout(6500),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+      },
+    });
+    if (!resp.ok) return meta;
+    const html = await resp.text();
+
+    if (!meta.title) {
+      meta.title =
+        extractMetaContent(html, 'og:title') ||
+        html.match(/<title>([^<]+)<\/title>/i)?.[1]?.replace(/\s*-\s*YouTube$/i, '').trim();
+    }
+
+    const ogDesc =
+      extractMetaContent(html, 'og:description') ||
+      extractMetaContent(html, 'description');
+
+    if (platform === 'youtube') {
+      const shortDescMatch = html.match(/"shortDescription":"((?:\\.|[^"\\])*)"/);
+      if (shortDescMatch?.[1]) {
+        try {
+          meta.description = JSON.parse(`"${shortDescMatch[1]}"`) as string;
+        } catch {
+          meta.description = decodeHtmlEntities(shortDescMatch[1]);
+        }
+      }
+      const lenMatch = html.match(/"lengthSeconds":"(\d+)"/);
+      if (lenMatch?.[1]) {
+        meta.durationSec = parseInt(lenMatch[1], 10);
+      }
+      if (!meta.author) {
+        const authorMatch = html.match(/"author":"((?:\\.|[^"\\])*)"/);
+        if (authorMatch?.[1]) {
+          try {
+            meta.author = JSON.parse(`"${authorMatch[1]}"`) as string;
+          } catch {
+            meta.author = authorMatch[1];
+          }
+        }
+      }
+    }
+
+    if (!meta.description && ogDesc) {
+      meta.description = ogDesc;
+    }
+
+    // Detect explicit 1001Tracklists / MixesDB / TrackID link inside description
+    if (meta.description) {
+      const extMatch = meta.description.match(
+        /https?:\/\/(?:www\.)?(?:1001tracklists\.com|mixesdb\.com|trackid\.net)[^\s)]+/i
+      );
+      if (extMatch?.[0]) {
+        meta.externalTracklistUrl = extMatch[0];
+      }
+    }
+
+    const ytChapters = platform === 'youtube' ? extractYouTubeChaptersFromHtml(html) : [];
+    const jsonLdTracks = extractJsonLdTracksFromHtml(html);
+    const descTracks = meta.description ? parseTracklistFromText(meta.description) : [];
+
+    const candidates = [ytChapters, descTracks, jsonLdTracks].sort(
+      (a, b) => b.length - a.length
+    );
+    if (candidates[0] && candidates[0].length > 0) {
+      meta.structuredTracks = candidates[0];
+    }
+  } catch {
+    // Some social platforms block direct scraping; Gemini handles fallback cleanly
+  }
+
+  return meta;
+}
+
+interface RawTrackPayload {
+  timestamp?: string;
+  timestampSec?: number;
+  title?: string;
+  artist?: string;
+  remix?: string;
+  label?: string;
+  year?: string;
+  bpm?: number;
+  camelotKey?: string;
+  musicalKey?: string;
+  genre?: string;
+  energy?: number;
+  confidence?: number;
+  transitionNote?: string;
+  fingerprintProvider?: 'acrcloud' | 'audd';
+  directSpotifyUrl?: string;
+  directYoutubeUrl?: string;
+  directAppleMusicUrl?: string;
+}
+
+function normalizeSessionPayload(
+  parsed: Record<string, unknown>,
+  defaults: {
+    platform: MixSession['platform'];
+    sourceUrl?: string;
+    uploadedFileName?: string;
+    sources?: GroundingSource[];
+    durationSec?: number;
+  }
+): MixSession {
+  const rawTracks = Array.isArray(parsed.tracks)
+    ? (parsed.tracks as RawTrackPayload[])
+    : [];
+
+  const tracks: TrackItem[] = rawTracks.map((t, index) => {
+    const artist = String(t.artist || 'Artista ID').trim();
+    const baseTitle = String(t.title || `ID Track ${index + 1}`).trim();
+    const remixStr = t.remix ? String(t.remix).trim() : '';
+    const title =
+      remixStr && !baseTitle.toLowerCase().includes(remixStr.toLowerCase())
+        ? `${baseTitle} (${remixStr})`
+        : baseTitle;
+
+    const timestampSec =
+      typeof t.timestampSec === 'number' && Number.isFinite(t.timestampSec) && t.timestampSec >= 0
+        ? Math.round(t.timestampSec)
+        : parseTimestampToSeconds(String(t.timestamp || formatTimestamp(index * 240)).trim());
+
+    const bpmNum = Number(t.bpm);
+    const bpm =
+      Number.isFinite(bpmNum) && bpmNum >= 60 && bpmNum <= 210
+        ? Math.round(bpmNum * 10) / 10
+        : 128;
+    const energyNum = Number(t.energy);
+    const energy = Number.isFinite(energyNum)
+      ? Math.max(1, Math.min(10, Math.round(energyNum)))
+      : 7;
+    const confNum = Number(t.confidence);
+    const confidence = Number.isFinite(confNum)
+      ? Math.max(40, Math.min(100, Math.round(confNum)))
+      : 88;
+    const camelotKey = String(t.camelotKey || '8A').trim().toUpperCase();
+
+    const validCamelot = /^(1[0-2]|[1-9])[AB]$/.test(camelotKey) ? camelotKey : '8A';
+    const scaleInfo = camelotToMusicalScale(
+      validCamelot,
+      t.musicalKey ? String(t.musicalKey).trim() : undefined
+    );
+
+    const baseLinks = buildPlatformLinks(artist, title);
+    const links = {
+      ...baseLinks,
+      spotify: t.directSpotifyUrl ? String(t.directSpotifyUrl).trim() : baseLinks.spotify,
+      youtube: t.directYoutubeUrl ? String(t.directYoutubeUrl).trim() : baseLinks.youtube,
+    };
+
+    return {
+      id: `trk-${Date.now()}-${index + 1}`,
+      position: index + 1,
+      timestamp: formatTimestamp(timestampSec),
+      timestampSec,
+      title,
+      artist,
+      label: t.label ? String(t.label).trim() : undefined,
+      year: t.year ? String(t.year).trim() : undefined,
+      bpm,
+      camelotKey: validCamelot,
+      musicalKey: t.musicalKey ? String(t.musicalKey).trim() : scaleInfo.shortKey,
+      genre: String(t.genre || parsed.dominantGenre || 'Techno / House').trim(),
+      energy,
+      confidence,
+      transitionNote: t.transitionNote ? String(t.transitionNote).trim() : undefined,
+      links,
+    };
+  });
+
+  const avgBpm =
+    tracks.length > 0
+      ? Math.round((tracks.reduce((sum, tr) => sum + tr.bpm, 0) / tracks.length) * 10) / 10
+      : 128;
+
+  const lastTrackSec = tracks.length > 0 ? tracks[tracks.length - 1].timestampSec + 270 : 3600;
+  const durationSec =
+    defaults.durationSec && defaults.durationSec > 0
+      ? defaults.durationSec
+      : Number(parsed.durationSec) > 0
+        ? Number(parsed.durationSec)
+        : lastTrackSec;
+
+  return {
+    id: `mix-${Date.now()}`,
+    title: String(parsed.title || defaults.uploadedFileName || 'Sesión DJ Analizada').trim(),
+    djName: String(parsed.djName || 'DJ Set').trim(),
+    platform: defaults.platform,
+    sourceUrl: defaults.sourceUrl,
+    uploadedFileName: defaults.uploadedFileName,
+    durationSec,
+    durationLabel: formatTimestamp(durationSec),
+    avgBpm,
+    dominantGenre: String(parsed.dominantGenre || tracks[0]?.genre || 'Electronic').trim(),
+    analyzedAt: new Date().toISOString(),
+    summary: parsed.summary ? String(parsed.summary).trim() : undefined,
+    tracks,
+    sources: defaults.sources,
+  };
+}
+
+const SESSION_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    title: { type: Type.STRING },
+    djName: { type: Type.STRING },
+    dominantGenre: { type: Type.STRING },
+    durationSec: { type: Type.NUMBER },
+    summary: { type: Type.STRING },
+    tracks: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          timestamp: { type: Type.STRING },
+          artist: { type: Type.STRING },
+          title: { type: Type.STRING },
+          label: { type: Type.STRING },
+          year: { type: Type.STRING },
+          bpm: { type: Type.NUMBER },
+          camelotKey: { type: Type.STRING },
+          musicalKey: { type: Type.STRING },
+          genre: { type: Type.STRING },
+          energy: { type: Type.INTEGER },
+          confidence: { type: Type.INTEGER },
+          transitionNote: { type: Type.STRING },
+        },
+        required: ['timestamp', 'artist', 'title', 'bpm', 'camelotKey', 'genre', 'energy'],
+      },
+    },
+  },
+  required: ['title', 'djName', 'dominantGenre', 'tracks'],
+};
+
+const CHUNK_TRACKS_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    tracks: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          offsetSec: { type: Type.NUMBER },
+          artist: { type: Type.STRING },
+          title: { type: Type.STRING },
+          remix: { type: Type.STRING },
+          label: { type: Type.STRING },
+          year: { type: Type.STRING },
+          bpm: { type: Type.NUMBER },
+          camelotKey: { type: Type.STRING },
+          musicalKey: { type: Type.STRING },
+          genre: { type: Type.STRING },
+          energy: { type: Type.INTEGER },
+          confidence: { type: Type.INTEGER },
+          heardLyrics: { type: Type.STRING },
+          sonicClues: { type: Type.STRING },
+          transitionNote: { type: Type.STRING },
+        },
+        required: ['offsetSec', 'artist', 'title', 'bpm', 'camelotKey', 'genre', 'energy'],
+      },
+    },
+  },
+  required: ['tracks'],
+};
+
+interface ModelAttempt {
+  model: string;
+  withSearch: boolean;
+  thinkingLevel?: ThinkingLevel;
+}
+
+function isRetryableModelError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : '';
+  return (
+    msg.includes('429') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota') ||
+    msg.includes('503') ||
+    msg.includes('unavailable') ||
+    msg.includes('overloaded') ||
+    msg.includes('not_found') ||
+    msg.includes('404') ||
+    msg.includes('invalid_argument') ||
+    msg.includes('not supported')
+  );
+}
+
+async function generateWithFallback(
+  ai: GoogleGenAI,
+  prompt: string,
+  useSearchGrounding: boolean
+) {
+  // Primary: gemini-4-hydrogen & gemini-3.1-flash-lite (AI Studio) + gemini-2.5-flash (public Vercel API keys)
+  const attempts: ModelAttempt[] = useSearchGrounding
+    ? [
+        { model: 'gemini-4-hydrogen', withSearch: true, thinkingLevel: ThinkingLevel.LOW },
+        { model: 'gemini-3.1-flash-lite', withSearch: true, thinkingLevel: ThinkingLevel.MINIMAL },
+        { model: 'gemini-2.5-flash', withSearch: true },
+        { model: 'gemini-4-hydrogen', withSearch: false, thinkingLevel: ThinkingLevel.LOW },
+        { model: 'gemini-2.5-flash', withSearch: false },
+      ]
+    : [
+        { model: 'gemini-4-hydrogen', withSearch: false, thinkingLevel: ThinkingLevel.LOW },
+        { model: 'gemini-3.1-flash-lite', withSearch: false, thinkingLevel: ThinkingLevel.MINIMAL },
+        { model: 'gemini-2.5-flash', withSearch: false },
+      ];
+
+  let lastErr: unknown = null;
+  let quotaErr: unknown = null;
+
+  for (const attempt of attempts) {
+    try {
+      const baseConfig = attempt.withSearch
+        ? {
+            tools: [{ googleSearch: {} }],
+          }
+        : {
+            responseMimeType: 'application/json',
+            responseSchema: SESSION_SCHEMA,
+          };
+
+      const config = attempt.thinkingLevel
+        ? {
+            ...baseConfig,
+            thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
+          }
+        : baseConfig;
+
+      return await ai.models.generateContent({
+        model: attempt.model,
+        contents: prompt,
+        config,
+      });
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (msg.includes('429') || msg.includes('resource_exhausted') || msg.includes('quota')) {
+        quotaErr = err;
+      }
+      if (!isRetryableModelError(err)) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+  }
+
+  throw quotaErr || lastErr;
+}
+
+async function generateAudioWithFallback(
+  ai: GoogleGenAI,
+  mimeType: string,
+  base64Audio: string,
+  promptText: string,
+  schema: Record<string, unknown>
+) {
+  const audioModels: Array<{
+    model: string;
+    thinkingLevel?: ThinkingLevel;
+    useSchema: boolean;
+  }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, useSchema: true },
+    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, useSchema: true },
+    { model: 'gemini-2.5-flash', useSchema: true },
+    { model: 'gemini-2.5-flash', useSchema: false },
+  ];
+
+  let lastErr: unknown = null;
+
+  for (const candidate of audioModels) {
+    try {
+      const baseConfig = candidate.useSchema
+        ? {
+            responseMimeType: 'application/json',
+            responseSchema: schema,
+          }
+        : {
+            responseMimeType: 'application/json',
+          };
+
+      const config = candidate.thinkingLevel
+        ? {
+            ...baseConfig,
+            thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+          }
+        : baseConfig;
+
+      return await ai.models.generateContent({
+        model: candidate.model,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: base64Audio,
+              },
+            },
+            { text: promptText },
+          ],
+        },
+        config,
+      });
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableModelError(err)) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+  }
+
+  throw lastErr || new Error('El motor de audio no devolvió resultados.');
+}
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 20 * 1024 * 1024 },
+});
+
+function maybeMultipartAudio(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const contentType = req.headers['content-type'] || '';
+  if (contentType.toLowerCase().includes('multipart/form-data')) {
+    upload.single('audio')(req, res, next);
+    return;
+  }
+  next();
+}
+
+export function createApiApp(): express.Express {
+  const app = express();
+  app.use(express.json({ limit: '6mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      hasGeminiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      fingerprintProvider: getConfiguredFingerprintProvider(),
+    });
+  });
+
+  app.post('/api/analyze-url', async (req, res) => {
+    try {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      const extraContext =
+        typeof req.body?.extraContext === 'string' ? req.body.extraContext.trim() : '';
+
+      const detected = detectSocialPlatform(rawUrl);
+      if (!detected.valid) {
+        return res.status(400).json({
+          error:
+            'Introduce un enlace válido de YouTube, SoundCloud, Mixcloud, Instagram, TikTok o 1001Tracklists.',
+        });
+      }
+
+      // Layer 1: Direct zero-quota metadata, YouTube chapters, JSON-LD & description extraction
+      const scraped = await fetchPublicPageMetadata(detected.normalizedUrl, detected.platform);
+      const directParsed = scraped.structuredTracks ?? [];
+
+      const hasDirectTracks = directParsed.length >= 2;
+
+      const prompt = [
+        `Eres un archivista forense de 1001Tracklists, MixesDB, Beatport y Discogs, además de profesor de cabina DJ underground.`,
+        `Analiza con MÁXIMA PRECISIÓN esta sesión de DJ: ${detected.normalizedUrl} (Plataforma: ${detected.label}).`,
+        scraped.title ? `Título real detectado en la página: "${scraped.title}"` : '',
+        scraped.author ? `Canal / DJ detectado: "${scraped.author}"` : '',
+        scraped.externalTracklistUrl
+          ? `Enlace directo de tracklist encontrado en la descripción: ${scraped.externalTracklistUrl}`
+          : '',
+        extraContext ? `Contexto adicional del usuario: ${extraContext}` : '',
+        hasDirectTracks
+          ? `Se han extraído estos ${directParsed.length} temas REALES de los capítulos/descripción de la sesión:\n${directParsed
+              .map((t) => `${t.timestamp} ${t.artist} - ${t.title}`)
+              .join('\n')}\nCONSERVA EXACTAMENTE estos mismos temas, artistas y minutos sin inventar ni omitir ninguno. Enriquécelos con: Remix exacto si existe, BPM real preciso de Beatport/Discogs, clave Camelot exacta (1A-12B) + escala musical (ej. Am, Em, C#m, Gb), sello/año real, energía (1-10) y una guía práctica paso a paso en "transitionNote" explicando cómo mezclar cada tema (compases, EQ LOW y momento de entrada).`
+          : scraped.description
+            ? `Descripción de la página:\n${scraped.description.slice(0, 2400)}\nBusca activamente en Google (1001Tracklists, TrackID.net, MixesDB, Beatport, Discogs, comentarios de YouTube y SoundCloud) el tracklist REAL y exacto de esta sesión. Prioriza títulos verificados y remixes exactos; nunca inventes títulos falsos: si un tema es un unreleased real del DJ, márcalo como "ID - Unreleased". Incluye minutos exactos, BPM real, clave Camelot 1A-12B, escala musical, sello/año y consejo práctico de mezcla.`
+            : `Busca activamente en Google (1001Tracklists, MixesDB, TrackID.net, Beatport, Discogs, YouTube y SoundCloud) el título real de esta sesión, el DJ y el tracklist más exacto posible con minutos, remix exacto, BPM real, escala musical, clave Camelot, sello/año y nota técnica de mezcla.`,
+        `Devuelve ÚNICAMENTE un objeto JSON válido con esta estructura exacta:`,
+        `{"title":"...","djName":"...","dominantGenre":"...","durationSec":3600,"summary":"Resumen breve en español","tracks":[{"timestamp":"00:00","artist":"...","title":"...","label":"...","year":"...","bpm":132,"camelotKey":"8A","musicalKey":"Am","genre":"...","energy":8,"confidence":92,"transitionNote":"..."}]}`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      try {
+        const ai = getGeminiClient();
+        const response = await generateWithFallback(ai, prompt, !hasDirectTracks);
+        const text = response.text;
+        if (!text) {
+          throw new Error('El motor de análisis no devolvió contenido.');
+        }
+
+        const parsed = extractJsonObject(text);
+        const groundingChunks =
+          response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+        const sources: GroundingSource[] = groundingChunks
+          .map((chunk) => {
+            const web = (chunk as { web?: { uri?: string; title?: string } }).web;
+            if (!web?.uri) return null;
+            return { title: web.title || web.uri, uri: web.uri };
+          })
+          .filter((item): item is GroundingSource => item !== null)
+          .slice(0, 6);
+
+        const session = normalizeSessionPayload(parsed, {
+          platform: detected.platform,
+          sourceUrl: detected.normalizedUrl,
+          sources,
+          durationSec: scraped.durationSec,
+        });
+
+        if (session.tracks.length > 0) {
+          return res.json({ session });
+        }
+      } catch (aiErr) {
+        if (hasDirectTracks) {
+          const tracks = hydrateParsedTracks(directParsed);
+          const durationSec =
+            scraped.durationSec ||
+            (tracks[tracks.length - 1]?.timestampSec ?? 0) + 270;
+          const session: MixSession = {
+            id: `mix-${Date.now()}`,
+            title: scraped.title || 'Sesión DJ extraída del enlace',
+            djName: scraped.author || detected.label,
+            platform: detected.platform,
+            sourceUrl: detected.normalizedUrl,
+            durationSec,
+            durationLabel: formatTimestamp(durationSec),
+            avgBpm: 128,
+            dominantGenre: 'Club / DJ Set',
+            analyzedAt: new Date().toISOString(),
+            summary:
+              'Tracklist extraída directamente de los capítulos de la publicación (enriquecimiento IA de BPM/clave en pausa por configuración o límite de cuota).',
+            tracks,
+            sources: [{ title: scraped.title || detected.label, uri: detected.normalizedUrl }],
+          };
+          return res.json({ session });
+        }
+
+        const friendly = formatFriendlyApiError(aiErr);
+        console.error('Error in /api/analyze-url:', aiErr);
+        return res.status(friendly.status).json({ error: friendly.message });
+      }
+
+      return res.status(422).json({
+        error:
+          'No se pudieron identificar temas en ese enlace. Prueba con un enlace público de YouTube, SoundCloud o Mixcloud.',
+      });
+    } catch (err) {
+      const friendly = formatFriendlyApiError(err);
+      console.error('Error in /api/analyze-url:', err);
+      return res.status(friendly.status).json({ error: friendly.message });
+    }
+  });
+
+  /**
+   * Stage A (Unlimited File Size Pipeline):
+   * Analyzes a compact audio segment (<= 750 KB, proxy- & Vercel-safe) from a DJ set of ANY size.
+   * Accepts both multipart/form-data ("audio") and JSON ("audioBase64") so proxy restrictions never block uploads.
+   */
+  app.post('/api/analyze-audio-chunk', maybeMultipartAudio, async (req, res) => {
+    try {
+      const file = req.file;
+      const bodyBase64 =
+        typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
+
+      if (!file && !bodyBase64) {
+        return res.status(400).json({ error: 'Falta el fragmento de audio a analizar.' });
+      }
+
+      const windowStartSec = Math.max(0, Math.round(Number(req.body?.windowStartSec) || 0));
+      const windowEndSec = Math.max(
+        windowStartSec + 1,
+        Math.round(Number(req.body?.windowEndSec) || windowStartSec + 30)
+      );
+      const totalDurationSec = Math.max(
+        windowEndSec,
+        Math.round(Number(req.body?.totalDurationSec) || windowEndSec)
+      );
+      const chunkIndex = Math.max(0, Math.round(Number(req.body?.chunkIndex) || 0));
+      const totalChunks = Math.max(1, Math.round(Number(req.body?.totalChunks) || 1));
+      const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : 'DJ Set';
+      const extraContext =
+        typeof req.body?.extraContext === 'string' ? req.body.extraContext.trim() : '';
+      const detectedBpmNum = Number(req.body?.detectedBpm);
+      const detectedBpm =
+        Number.isFinite(detectedBpmNum) && detectedBpmNum >= 70 && detectedBpmNum <= 200
+          ? Math.round(detectedBpmNum * 10) / 10
+          : null;
+
+      const rawMime = file
+        ? file.mimetype
+        : typeof req.body?.mimeType === 'string'
+          ? req.body.mimeType
+          : '';
+      const mimeType = normalizeAudioMimeType(rawMime, file?.originalname || fileName);
+      const audioBuffer = file ? file.buffer : Buffer.from(bodyBase64, 'base64');
+
+      // PRIORITY #1: Real Shazam-grade acoustic fingerprinting (ACRCloud / AudD) when configured.
+      // Returns exact verified track identity immediately with zero LLM hallucination!
+      const fpMatch = await identifyAudioFingerprint(
+        audioBuffer,
+        file?.originalname || fileName,
+        mimeType
+      );
+      if (fpMatch) {
+        const providerTag = fpMatch.provider === 'acrcloud' ? 'ACRCloud' : 'AudD';
+        const verifiedTrack: ChunkTrackCandidate = {
+          timestampSec: windowStartSec,
+          timestamp: formatTimestamp(windowStartSec),
+          artist: fpMatch.artist,
+          title: fpMatch.title,
+          label: fpMatch.label,
+          year: fpMatch.year,
+          bpm: detectedBpm ?? 128,
+          camelotKey: '8A',
+          musicalKey: 'Am',
+          genre: fpMatch.genre || 'Electronic',
+          energy: 8,
+          confidence: fpMatch.confidence,
+          fingerprintProvider: fpMatch.provider,
+          directSpotifyUrl: fpMatch.spotifyUrl,
+          directYoutubeUrl: fpMatch.youtubeUrl,
+          directAppleMusicUrl: fpMatch.appleMusicUrl,
+          transitionNote: `Identificado por huella acústica real (${providerTag}).`,
+        };
+        return res.json({ tracks: [verifiedTrack], provider: fpMatch.provider });
+      }
+
+      // FALLBACK: Gemini audio listening with STRICT ANTI-HALLUCINATION guardrails
+      const ai = getGeminiClient();
+      const base64Audio = file ? file.buffer.toString('base64') : bodyBase64;
+
+      const promptText = [
+        `Eres un analista de audio de sesiones DJ escuchando el tramo ${chunkIndex + 1}/${totalChunks} (${formatTimestamp(windowStartSec)} – ${formatTimestamp(windowEndSec)} de ${formatTimestamp(totalDurationSec)}) del archivo "${fileName}".`,
+        extraContext ? `Pista del usuario (DJ / club / estilo): "${extraContext}".` : '',
+        detectedBpm
+          ? `BPM físico medido en este tramo por detector de transitorios: ~${detectedBpm} BPM (úsalo como referencia real, comprobando si es mitad/doble tiempo).`
+          : '',
+        `REGLA CRÍTICA ANTI-ALUCINACIÓN (OBLIGATORIA):`,
+        `1. PROHIBIDO INVENTAR O ADIVINAR nombres de canciones famosas si no estás seguro al >= 85% por vocales, letra o melodía inconfundible. Prefiere SIEMPRE marcar un tema instrumental dudoso como ID honesto antes que poner un título falso.`,
+        `2. En "heardLyrics", transcribe TEXTUALMENTE cualquier frase vocal, estribillo o sample hablado real que escuches (si no hay voces claras, déjalo vacío). Esas letras exactas se buscarán en Google en la siguiente fase.`,
+        `3. En "sonicClues", describe con precisión técnica lo que realmente suena (ej. "kick 4x4 tech-house, bajo rodante, hi-hat abierto, sin vocales").`,
+        `4. Solo pon un Artista y Título reales si los reconoces con >= 85% de certeza real. Si es un tema instrumental de club sin huella acústica ni vocal identificable, responde EXACTAMENTE con: artist: "ID (Sin huella acústica)", title: "Tramo instrumental · [breve descripción sonora real]", confidence: 45.`,
+        `5. Si durante este tramo ocurre una mezcla clara donde entra un segundo tema distinto, devuelve ambos con su "offsetSec" (0 a ${windowEndSec - windowStartSec}).`,
+        `6. Estima BPM real, clave Camelot (1A-12B), escala musical (ej. Am, F#m), género, energía (1-10) y nota técnica de mezcla en español.`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const response = await generateAudioWithFallback(
+        ai,
+        mimeType,
+        base64Audio,
+        promptText,
+        CHUNK_TRACKS_SCHEMA
+      );
+
+      const rawText = response.text;
+      if (!rawText) {
+        return res.json({ tracks: [] });
+      }
+
+      const parsed = extractJsonObject(rawText) as {
+        tracks?: Array<{
+          offsetSec?: number;
+          artist?: string;
+          title?: string;
+          remix?: string;
+          label?: string;
+          year?: string;
+          bpm?: number;
+          camelotKey?: string;
+          musicalKey?: string;
+          genre?: string;
+          energy?: number;
+          confidence?: number;
+          heardLyrics?: string;
+          sonicClues?: string;
+          transitionNote?: string;
+        }>;
+      };
+
+      const windowLen = windowEndSec - windowStartSec;
+      const tracks: ChunkTrackCandidate[] = (parsed.tracks ?? []).map((t) => {
+        const relOffset = Math.max(0, Math.min(windowLen, Math.round(Number(t.offsetSec) || 0)));
+        const absSec = windowStartSec + relOffset;
+        const rawBpm = Number(t.bpm);
+        const bpm =
+          Number.isFinite(rawBpm) && rawBpm >= 60 && rawBpm <= 210
+            ? Math.round(rawBpm * 10) / 10
+            : detectedBpm ?? 128;
+        const camelotRaw = String(t.camelotKey || '8A').trim().toUpperCase();
+        const camelotKey = /^(1[0-2]|[1-9])[AB]$/.test(camelotRaw) ? camelotRaw : '8A';
+        const scale = camelotToMusicalScale(camelotKey, t.musicalKey);
+
+        return {
+          timestampSec: absSec,
+          timestamp: formatTimestamp(absSec),
+          artist: String(t.artist || 'Artista ID').trim(),
+          title: String(t.title || 'ID Track').trim(),
+          remix: t.remix ? String(t.remix).trim() : undefined,
+          label: t.label ? String(t.label).trim() : undefined,
+          year: t.year ? String(t.year).trim() : undefined,
+          bpm,
+          camelotKey,
+          musicalKey: t.musicalKey ? String(t.musicalKey).trim() : scale.shortKey,
+          genre: String(t.genre || 'Electronic').trim(),
+          energy: Math.max(1, Math.min(10, Math.round(Number(t.energy) || 7))),
+          confidence: Math.max(40, Math.min(100, Math.round(Number(t.confidence) || 75))),
+          heardLyrics: t.heardLyrics ? String(t.heardLyrics).trim() : undefined,
+          sonicClues: t.sonicClues ? String(t.sonicClues).trim() : undefined,
+          transitionNote: t.transitionNote ? String(t.transitionNote).trim() : undefined,
+        };
+      });
+
+      return res.json({ tracks });
+    } catch (err) {
+      const friendly = formatFriendlyApiError(err);
+      console.error('Error in /api/analyze-audio-chunk:', err);
+      return res.status(friendly.status).json({ error: friendly.message });
+    }
+  });
+
+  /**
+   * Stage B (Precision Track Verification):
+   * Cross-checks merged chunk candidates + transcribed lyrics + filename + DJ context
+   * using Google Search Grounding (Beatport, Discogs, 1001Tracklists, Genius, SoundCloud)
+   * to dramatically improve track identification accuracy.
+   */
+  app.post('/api/verify-tracks', async (req, res) => {
+    try {
+      const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : 'Sesión DJ';
+      const extraContext =
+        typeof req.body?.extraContext === 'string' ? req.body.extraContext.trim() : '';
+      const totalDurationSec = Math.max(1, Math.round(Number(req.body?.totalDurationSec) || 0));
+      const candidates = Array.isArray(req.body?.candidates)
+        ? (req.body.candidates as ChunkTrackCandidate[])
+        : [];
+
+      if (candidates.length === 0) {
+        return res.status(400).json({ error: 'No hay candidatos de temas para verificar.' });
+      }
+
+      const fallbackSession = normalizeSessionPayload(
+        {
+          title: fileName.replace(/\.[^/.]+$/, '') || 'Sesión DJ Analizada',
+          djName: extraContext || 'DJ Set Local',
+          dominantGenre: candidates[0]?.genre || 'Electronic',
+          durationSec: totalDurationSec,
+          summary: `Tracklist extraída por tramos de audio (${candidates.length} temas detectados).`,
+          tracks: candidates,
+        },
+        {
+          platform: 'upload',
+          uploadedFileName: fileName,
+          durationSec: totalDurationSec,
+        }
+      );
+
+      const fingerprintedCount = candidates.filter((c) => Boolean(c.fingerprintProvider)).length;
+
+      try {
+        const ai = getGeminiClient();
+        const candidateLines = candidates
+          .map(
+            (c, i) =>
+              `${i + 1}. [${c.timestamp}] ${c.fingerprintProvider ? `[VERIFICADO POR HUELLA ACÚSTICA ${c.fingerprintProvider.toUpperCase()}] ` : ''}Candidato: "${c.artist} - ${c.title}${c.remix ? ` (${c.remix})` : ''}" | BPM: ${c.bpm} | Clave: ${c.camelotKey} | Confianza: ${c.confidence}%${c.heardLyrics ? ` | Letras escuchadas: "${c.heardLyrics}"` : ''}${c.sonicClues ? ` | Pistas sonoras: "${c.sonicClues}"` : ''}`
+          )
+          .join('\n');
+
+        const verifyPrompt = [
+          `Eres un verificador experto de tracklists de 1001Tracklists, Beatport, Discogs, Genius y Traxsource.`,
+          `Hemos analizado por tramos de audio una sesión DJ llamada "${fileName}" (duración ${formatTimestamp(totalDurationSec)}).`,
+          extraContext ? `Contexto aportado por el DJ: "${extraContext}".` : '',
+          `Estos son los temas y letras/pistas escuchadas en cada tramo:`,
+          candidateLines,
+          `TAREA DE VERIFICACIÓN SIN ALUCINACIONES:`,
+          `1. Para cualquier tema marcado como [VERIFICADO POR HUELLA ACÚSTICA]: CONSERVA EXACTAMENTE su Artista y Título reales SIN cambiarlos ni reemplazarlos. Solo busca en Beatport/Discogs su BPM exacto, clave Camelot (1A-12B), escala musical, sello/año y añade una guía clara de mezcla en "transitionNote".`,
+          `2. Para temas NO verificados por huella que SÍ tienen "Letras escuchadas": usa Google Search para identificar la canción real exacta por esa letra.`,
+          `3. PROHIBIDO INVENTAR títulos para tramos marcados como "ID (Sin huella acústica)" que no tienen letras verificables en Google: mantenlos honestamente como "ID (Sin huella acústica)" con su descripción sonora real, BPM, clave y nota de mezcla.`,
+          `4. Fusiona duplicados SOLO si dos tramos consecutivos son claramente el mismo tema real identificado (conservando el timestamp más temprano). NO borres ni colapses tramos instrumentales distintos separados en el tiempo.`,
+          `5. Conserva el orden cronológico y los timestamps reales.`,
+          `Devuelve ÚNICAMENTE un objeto JSON válido con esta estructura exacta:`,
+          `{"title":"...","djName":"...","dominantGenre":"...","durationSec":${totalDurationSec},"summary":"Resumen breve en español indicando cuántos temas se verificaron con precisión","tracks":[{"timestamp":"00:00","artist":"...","title":"...","label":"...","year":"...","bpm":132,"camelotKey":"8A","musicalKey":"Am","genre":"...","energy":8,"confidence":94,"transitionNote":"..."}]}`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const response = await generateWithFallback(ai, verifyPrompt, true);
+        const text = response.text;
+        if (!text) {
+          return res.json({ session: fallbackSession });
+        }
+
+        const parsed = extractJsonObject(text);
+        const groundingChunks =
+          response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+        const sources: GroundingSource[] = groundingChunks
+          .map((chunk) => {
+            const web = (chunk as { web?: { uri?: string; title?: string } }).web;
+            if (!web?.uri) return null;
+            return { title: web.title || web.uri, uri: web.uri };
+          })
+          .filter((item): item is GroundingSource => item !== null)
+          .slice(0, 6);
+
+        // Preserve verified direct Spotify/YouTube links from fingerprinted Stage A candidates
+        if (Array.isArray(parsed.tracks) && fingerprintedCount > 0) {
+          for (const raw of parsed.tracks as RawTrackPayload[]) {
+            const rawSec =
+              typeof raw.timestampSec === 'number'
+                ? raw.timestampSec
+                : parseTimestampToSeconds(String(raw.timestamp || '00:00'));
+            const matchedCand = candidates.find(
+              (c) =>
+                c.fingerprintProvider &&
+                (Math.abs(c.timestampSec - rawSec) <= 35 ||
+                  (raw.title &&
+                    c.title.toLowerCase().includes(String(raw.title).toLowerCase().slice(0, 12))))
+            );
+            if (matchedCand) {
+              raw.directSpotifyUrl = matchedCand.directSpotifyUrl;
+              raw.directYoutubeUrl = matchedCand.directYoutubeUrl;
+              raw.directAppleMusicUrl = matchedCand.directAppleMusicUrl;
+              raw.fingerprintProvider = matchedCand.fingerprintProvider;
+            }
+          }
+        }
+
+        const verifiedSession = normalizeSessionPayload(parsed, {
+          platform: 'upload',
+          uploadedFileName: fileName,
+          durationSec: totalDurationSec,
+          sources,
+        });
+
+        if (verifiedSession.tracks.length > 0) {
+          return res.json({ session: verifiedSession });
+        }
+
+        return res.json({ session: fallbackSession });
+      } catch (verifyErr) {
+        // Never discard Stage A audio recognition if Stage B web verification hits quota
+        console.warn('Stage B track verification skipped:', verifyErr);
+        return res.json({ session: fallbackSession });
+      }
+    } catch (err) {
+      const friendly = formatFriendlyApiError(err);
+      console.error('Error in /api/verify-tracks:', err);
+      return res.status(friendly.status).json({ error: friendly.message });
+    }
+  });
+
+  // Backward-compatible single-request audio analysis route
+  app.post('/api/analyze-audio', upload.single('audio'), async (req, res) => {
+    try {
+      const file = req.file;
+      if (!file) {
+        return res
+          .status(400)
+          .json({ error: 'Adjunta un archivo de audio (MP3, WAV, M4A, OGG o FLAC).' });
+      }
+
+      const allowedMime =
+        file.mimetype.startsWith('audio/') || file.mimetype === 'application/octet-stream';
+      if (!allowedMime) {
+        return res
+          .status(400)
+          .json({ error: 'El archivo subido no parece ser un formato de audio válido.' });
+      }
+
+      const ai = getGeminiClient();
+      const mimeType =
+        file.mimetype === 'application/octet-stream' ? 'audio/mpeg' : file.mimetype;
+      const base64Audio = file.buffer.toString('base64');
+      const durationHintSec = Number(req.body?.durationSec) || 0;
+
+      const response = await generateAudioWithFallback(
+        ai,
+        mimeType,
+        base64Audio,
+        [
+          `Escucha cuidadosamente este archivo de audio de sesión DJ ("${file.originalname}", duración aproximada ${durationHintSec > 0 ? formatTimestamp(durationHintSec) : 'desconocida'}).`,
+          `Desglosa la sesión en sus tracks o secciones musicales detectables: identifica temas conocidos si los reconoces por melodía, vocales o groove; cuando sea un instrumental o unreleased ID, descríbelo con precisión de DJ y estima su BPM real, tonalidad Camelot (1A-12B), nivel de energía (1-10), género y nota técnica de transición.`,
+          `Responde estrictamente con el esquema JSON solicitado en español.`,
+        ].join('\n'),
+        SESSION_SCHEMA
+      );
+
+      if (!response?.text) {
+        throw new Error('El motor de audio no devolvió resultados.');
+      }
+
+      const parsed = JSON.parse(response.text) as Record<string, unknown>;
+      const session = normalizeSessionPayload(parsed, {
+        platform: 'upload',
+        uploadedFileName: file.originalname,
+        durationSec: durationHintSec > 0 ? Math.round(durationHintSec) : undefined,
+      });
+
+      return res.json({ session });
+    } catch (err) {
+      const friendly = formatFriendlyApiError(err);
+      console.error('Error in /api/analyze-audio:', err);
+      return res.status(friendly.status).json({ error: friendly.message });
+    }
+  });
+
+  // Guarantee /api/* never falls through to Vite SPA HTML (<!doctype html>)
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      error: `Ruta API no encontrada (${req.method} ${req.originalUrl}).`,
+    });
+  });
+
+  // Always return JSON for multer / body-parser errors (never raw HTML)
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (!err) {
+        next();
+        return;
+      }
+      if (err instanceof multer.MulterError) {
+        res.status(413).json({
+          error:
+            'El fragmento de audio superó el límite permitido por el servidor. Inténtalo de nuevo.',
+        });
+        return;
+      }
+      const friendly = formatFriendlyApiError(err);
+      res.status(friendly.status).json({ error: friendly.message });
+    }
+  );
+
+  return app;
+}

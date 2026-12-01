@@ -1,0 +1,6 @@
+{
+  "name": "Underground Crate",
+  "description": "Extractor de tracklists para sesiones de DJ desde cualquier red social o archivo de audio, con cabina profesional de platos Technics y mesa de mezclas con Sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

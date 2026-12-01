@@ -1,0 +1,272 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Oswald", sans-serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", monospace;
+}
+
+@layer base {
+  html {
+    background-color: #121218;
+    color: #F4F4F8;
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: #121218;
+    overflow-x: hidden;
+  }
+}
+
+/* Subtle vinyl grooves + electric violet ambient glow over charcoal gray */
+.vinyl-backdrop {
+  background-image:
+    radial-gradient(circle at 82% 24%, rgba(157, 78, 221, 0.24) 0%, rgba(157, 78, 221, 0.06) 32%, transparent 62%),
+    radial-gradient(circle at 18% 82%, rgba(204, 255, 0, 0.08) 0%, transparent 48%),
+    repeating-radial-gradient(
+      circle at 80% 24%,
+      rgba(192, 132, 252, 0.06) 0px,
+      rgba(192, 132, 252, 0.06) 1px,
+      transparent 1px,
+      transparent 7px
+    );
+}
+
+/* Prominent Neon Underground Logo Glow — Acid Lime + Electric Violet dual halo */
+.neon-underground-ring {
+  box-shadow:
+    0 0 10px rgba(204, 255, 0, 0.8),
+    0 0 24px rgba(157, 78, 221, 0.65),
+    0 0 42px rgba(157, 78, 221, 0.32),
+    inset 0 0 14px rgba(204, 255, 0, 0.32);
+}
+
+.neon-underground-hero-ring {
+  box-shadow:
+    0 0 14px rgba(204, 255, 0, 0.9),
+    0 0 34px rgba(157, 78, 221, 0.78),
+    0 0 60px rgba(157, 78, 221, 0.36),
+    inset 0 0 18px rgba(204, 255, 0, 0.36);
+}
+
+.neon-underground-svg {
+  filter:
+    invert(1)
+    drop-shadow(0 0 5px rgba(204, 255, 0, 0.95))
+    drop-shadow(0 0 14px rgba(157, 78, 221, 0.75));
+}
+
+.neon-underground-mark {
+  filter:
+    contrast(1.12)
+    brightness(1.06)
+    drop-shadow(0 0 6px rgba(204, 255, 0, 0.92))
+    drop-shadow(0 0 18px rgba(157, 78, 221, 0.72));
+}
+
+/* Realistic Technics charcoal aluminum chassis texture */
+.technics-chassis {
+  background:
+    linear-gradient(145deg, #242432 0%, #191923 48%, #13131b 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(192, 132, 252, 0.14),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.85),
+    0 18px 40px rgba(0, 0, 0, 0.58);
+}
+
+.mixer-chassis {
+  background:
+    linear-gradient(180deg, #1f1f2c 0%, #161620 55%, #111118 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(192, 132, 252, 0.12),
+    0 18px 42px rgba(0, 0, 0, 0.62);
+}
+
+.pioneer-chassis {
+  background:
+    linear-gradient(180deg, #21212f 0%, #15151f 48%, #101017 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(192, 132, 252, 0.18),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.9),
+    0 20px 44px rgba(0, 0, 0, 0.68);
+}
+
+/* Pioneer CDJ-3000 machined aluminum knurled jog wheel outer rim */
+.pioneer-jog-rim {
+  background:
+    repeating-conic-gradient(
+      from 0deg,
+      #3a384c 0deg 3deg,
+      #1e1d29 3deg 6deg
+    );
+  box-shadow:
+    inset 0 2px 4px rgba(192, 132, 252, 0.22),
+    inset 0 -3px 8px rgba(0, 0, 0, 0.85),
+    0 14px 34px rgba(0, 0, 0, 0.9);
+}
+
+.pioneer-jog-platter {
+  background:
+    radial-gradient(circle at 35% 28%, rgba(192, 132, 252, 0.12) 0%, transparent 40%),
+    radial-gradient(circle at center, #181822 0%, #111118 72%, #232233 100%);
+}
+
+/* Vertical volume fader scale tick background */
+.fader-scale-ticks {
+  background-image:
+    repeating-linear-gradient(
+      to bottom,
+      rgba(255, 255, 255, 0.24) 0px,
+      rgba(255, 255, 255, 0.24) 1px,
+      transparent 1px,
+      transparent 16px
+    );
+}
+
+/* Vinyl grooves on spinning platter */
+.vinyl-grooves {
+  background:
+    radial-gradient(circle at 30% 25%, rgba(192, 132, 252, 0.14) 0%, transparent 32%),
+    radial-gradient(circle at 72% 76%, rgba(204, 255, 0, 0.09) 0%, transparent 34%),
+    repeating-radial-gradient(
+      circle at center,
+      #181822 0px,
+      #101016 1.5px,
+      #20202d 2.5px,
+      #0e0e14 4px
+    );
+}
+
+/* Custom hardware fader sliders */
+input[type="range"].dj-fader {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].dj-fader::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: #060709;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+input[type="range"].dj-fader::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 24px;
+  margin-top: -10px;
+  border-radius: 3px;
+  background:
+    linear-gradient(
+      90deg,
+      #2a2e37 0%,
+      #3a404c 42%,
+      #e5e7eb 48%,
+      #e5e7eb 52%,
+      #3a404c 58%,
+      #2a2e37 100%
+    );
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.8);
+}
+
+input[type="range"].dj-fader::-moz-range-track {
+  height: 5px;
+  border-radius: 3px;
+  background: #060709;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+input[type="range"].dj-fader::-moz-range-thumb {
+  width: 18px;
+  height: 24px;
+  border-radius: 3px;
+  background:
+    linear-gradient(
+      90deg,
+      #2a2e37 0%,
+      #3a404c 42%,
+      #e5e7eb 48%,
+      #e5e7eb 52%,
+      #3a404c 58%,
+      #2a2e37 100%
+    );
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.8);
+}
+
+/* Vertical pitch and channel volume faders */
+input[type="range"].dj-vfader {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+  writing-mode: vertical-lr;
+  direction: rtl;
+}
+
+input[type="range"].dj-vfader::-webkit-slider-runnable-track {
+  width: 5px;
+  border-radius: 3px;
+  background: #050608;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+input[type="range"].dj-vfader::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 22px;
+  height: 14px;
+  margin-left: -9px;
+  border-radius: 3px;
+  background:
+    linear-gradient(
+      180deg,
+      #353b47 0%,
+      #20242c 42%,
+      #f3f4f6 47%,
+      #f3f4f6 53%,
+      #20242c 58%,
+      #353b47 100%
+    );
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.82);
+}
+
+input[type="range"].dj-vfader::-moz-range-track {
+  width: 5px;
+  border-radius: 3px;
+  background: #050608;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+input[type="range"].dj-vfader::-moz-range-thumb {
+  width: 22px;
+  height: 14px;
+  border-radius: 3px;
+  background:
+    linear-gradient(
+      180deg,
+      #353b47 0%,
+      #20242c 42%,
+      #f3f4f6 47%,
+      #f3f4f6 53%,
+      #20242c 58%,
+      #353b47 100%
+    );
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.82);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    scroll-behavior: auto !important;
+  }
+}
