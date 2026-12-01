@@ -1046,7 +1046,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#121218] text-[#F4F4F8]">
+    <div className="min-h-screen w-full max-w-full overflow-x-clip bg-[#121218] text-[#F4F4F8]">
       <Header
         activeSection={activeSection}
         crateCount={crate.length}
@@ -1098,7 +1098,7 @@ export default function App() {
                 <div
                   role="tablist"
                   aria-label="Elegir equipo de cabina DJ"
-                  className="inline-flex items-center rounded-lg border border-[#9D4EDD]/35 bg-[#1B1B24] p-0.5"
+                  className="inline-flex max-w-full flex-wrap items-center rounded-lg border border-[#9D4EDD]/35 bg-[#1B1B24] p-0.5"
                 >
                   <button
                     type="button"
@@ -1176,8 +1176,8 @@ export default function App() {
               onReleaseIncomingDeck={(incomingDeck) => handleTogglePlay(incomingDeck)}
             />
 
-            {/* Keep true horizontal djay PRO layout at all widths (never collapses into an unusable vertical stack) */}
-            <div className="-mx-2 overflow-x-auto px-2 pb-1 sm:mx-0 sm:px-0">
+            {/* Keep true horizontal djay PRO layout inside a contained horizontal scroll viewport */}
+            <div className="w-full max-w-full overflow-x-auto overscroll-x-contain pb-1">
               <DjayConsole
                 hardwareMode={hardwareMode}
                 deckA={deckA}

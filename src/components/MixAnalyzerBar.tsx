@@ -101,7 +101,7 @@ export const MixAnalyzerBar: React.FC<MixAnalyzerBarProps> = ({
     >
       <div className="mx-auto grid max-w-[1440px] grid-cols-1 items-center gap-6 px-4 py-6 sm:px-6 lg:grid-cols-12 lg:px-8 lg:py-7">
         {/* Left: Bold condensed display + unified Mix/Upload workbench */}
-        <div className="lg:col-span-8">
+        <div className="min-w-0 lg:col-span-8">
           <h1
             className="font-[Oswald] text-3xl font-bold leading-[1.02] tracking-tight text-white sm:text-4xl lg:text-[2.8rem]"
             style={{ textWrap: 'balance' }}
@@ -161,7 +161,7 @@ export const MixAnalyzerBar: React.FC<MixAnalyzerBarProps> = ({
           <div
             role="tablist"
             aria-label="Modo de entrada de sesión"
-            className="mt-4 inline-flex rounded-full border border-[#9D4EDD]/30 bg-[#1B1B24] p-1"
+            className="mt-4 inline-flex max-w-full flex-wrap rounded-full border border-[#9D4EDD]/30 bg-[#1B1B24] p-1"
           >
             <button
               type="button"
@@ -484,7 +484,7 @@ export const MixAnalyzerBar: React.FC<MixAnalyzerBarProps> = ({
         </div>
 
         {/* Right: Prominent Neon-Lit Underground Community Seal + Active Session Summary */}
-        <div className="lg:col-span-4">
+        <div className="min-w-0 lg:col-span-4">
           <div className="rounded-2xl border border-[#9D4EDD]/35 bg-gradient-to-br from-[#1D1C29] via-[#1B1B24] to-[#15151E] p-5 shadow-[0_14px_36px_rgba(0,0,0,0.45)]">
             <div className="flex items-center gap-4">
               <div className="neon-underground-hero-ring relative flex h-28 w-28 shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-[#CCFF00] bg-[#12111C] p-1">

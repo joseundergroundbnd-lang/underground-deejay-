@@ -8,18 +8,40 @@
 
 @layer base {
   html {
+    width: 100%;
+    max-width: 100%;
     background-color: #121218;
     color: #F4F4F8;
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    overflow-x: clip;
+    -webkit-text-size-adjust: 100%;
   }
 
   body {
     margin: 0;
+    width: 100%;
+    max-width: 100%;
     min-height: 100vh;
+    min-height: 100dvh;
     background-color: #121218;
-    overflow-x: hidden;
+    overflow-x: clip;
+    padding-bottom: env(safe-area-inset-bottom);
   }
+
+  #root {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
+  }
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 /* Subtle vinyl grooves + electric violet ambient glow over charcoal gray */
