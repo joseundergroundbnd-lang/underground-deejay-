@@ -802,7 +802,9 @@ export default function App() {
         const mergedCandidates = mergeAnalyzedTrackChunks(collectedCandidates);
         if (mergedCandidates.length === 0) {
           throw new Error(
-            lastChunkError || 'No se pudieron identificar temas en los tramos de este archivo.'
+            fingerprintDiagnostic ||
+              lastChunkError ||
+              'No se pudieron identificar temas en los tramos de este archivo.'
           );
         }
 

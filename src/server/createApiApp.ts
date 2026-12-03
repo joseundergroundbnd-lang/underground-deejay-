@@ -108,6 +108,56 @@ async function fetchPublicPageMetadata(
       oembedUrl = `https://www.mixcloud.com/oembed/?url=${encodeURIComponent(url)}&format=json`;
     }
 
+    // 1b. Free public Mixcloud API (zero Gemini quota — includes official timestamped sections!)
+    if (platform === 'mixcloud') {
+      try {
+        const parsedUrl = new URL(url);
+        const cleanPath = parsedUrl.pathname.replace(/^\/+|\/+$/g, '');
+        if (cleanPath.includes('/')) {
+          const mcResp = await fetch(`https://api.mixcloud.com/${cleanPath}/`, {
+            signal: AbortSignal.timeout(5000),
+            headers: { 'User-Agent': 'Mozilla/5.0 (compatible; UndergroundCrate/1.0)' },
+          });
+          if (mcResp.ok) {
+            const mc = (await mcResp.json()) as {
+              name?: string;
+              user?: { name?: string };
+              audio_length?: number;
+              description?: string;
+              sections?: Array<{
+                start_time?: number;
+                section_type?: string;
+                track?: { name?: string; artist?: { name?: string } };
+              }>;
+            };
+            if (mc.name) meta.title = mc.name.trim();
+            if (mc.user?.name) meta.author = mc.user.name.trim();
+            if (typeof mc.audio_length === 'number' && mc.audio_length > 0) {
+              meta.durationSec = Math.round(mc.audio_length);
+            }
+            if (mc.description) meta.description = mc.description.trim();
+            const mcTracks: ParsedLineTrack[] = (mc.sections ?? [])
+              .filter((s) => s.track?.name && s.track?.artist?.name)
+              .map((s) => {
+                const sec = Math.max(0, Math.round(Number(s.start_time) || 0));
+                return {
+                  timestampSec: sec,
+                  timestamp: formatTimestamp(sec),
+                  artist: String(s.track?.artist?.name || '').trim(),
+                  title: String(s.track?.name || '').trim(),
+                };
+              });
+            if (mcTracks.length >= 2) {
+              meta.structuredTracks = mcTracks;
+              return meta;
+            }
+          }
+        }
+      } catch {
+        // Proceed to oEmbed/HTML fallback
+      }
+    }
+
     if (oembedUrl) {
       const resp = await fetch(oembedUrl, {
         signal: AbortSignal.timeout(4500),
@@ -167,6 +217,36 @@ async function fetchPublicPageMetadata(
           } catch {
             meta.author = authorMatch[1];
           }
+        }
+      }
+    }
+
+    if (platform === 'soundcloud') {
+      const scMatch = html.match(/__sc_hydration\s*=\s*(\[[\s\S]*?\]);/);
+      if (scMatch?.[1]) {
+        try {
+          const hydration = JSON.parse(scMatch[1]) as Array<{
+            hydratable?: string;
+            data?: {
+              title?: string;
+              description?: string;
+              duration?: number;
+              user?: { username?: string };
+            };
+          }>;
+          const sound = hydration.find((item) => item.hydratable === 'sound')?.data;
+          if (sound) {
+            if (sound.title) meta.title = sound.title.trim();
+            if (sound.user?.username) meta.author = sound.user.username.trim();
+            if (typeof sound.duration === 'number' && sound.duration > 1000) {
+              meta.durationSec = Math.round(sound.duration / 1000);
+            }
+            if (typeof sound.description === 'string' && sound.description.trim()) {
+              meta.description = sound.description.trim();
+            }
+          }
+        } catch {
+          // Ignore malformed hydration JSON
         }
       }
     }
@@ -421,17 +501,17 @@ async function generateWithFallback(
   prompt: string,
   useSearchGrounding: boolean
 ) {
-  // Active Gemini models per SDK specification (no deprecated 2.5 models)
+  // Active Gemini models prioritized for lowest token cost & highest free-tier quota
   const attempts: ModelAttempt[] = useSearchGrounding
     ? [
-        { model: 'gemini-4-hydrogen', withSearch: true, thinkingLevel: ThinkingLevel.LOW },
         { model: 'gemini-3.1-flash-lite', withSearch: true, thinkingLevel: ThinkingLevel.MINIMAL },
-        { model: 'gemini-4-hydrogen', withSearch: false, thinkingLevel: ThinkingLevel.LOW },
+        { model: 'gemini-4-hydrogen', withSearch: true, thinkingLevel: ThinkingLevel.LOW },
         { model: 'gemini-3.1-flash-lite', withSearch: false, thinkingLevel: ThinkingLevel.MINIMAL },
+        { model: 'gemini-4-hydrogen', withSearch: false, thinkingLevel: ThinkingLevel.LOW },
       ]
     : [
-        { model: 'gemini-4-hydrogen', withSearch: false, thinkingLevel: ThinkingLevel.LOW },
         { model: 'gemini-3.1-flash-lite', withSearch: false, thinkingLevel: ThinkingLevel.MINIMAL },
+        { model: 'gemini-4-hydrogen', withSearch: false, thinkingLevel: ThinkingLevel.LOW },
       ];
 
   let lastErr: unknown = null;
@@ -590,11 +670,36 @@ export function createApiApp(): express.Express {
         });
       }
 
-      // Layer 1: Direct zero-quota metadata, YouTube chapters, JSON-LD & description extraction
+      // Layer 1: Direct ZERO-QUOTA metadata, YouTube chapters, Mixcloud API, SoundCloud hydration & description extraction
       const scraped = await fetchPublicPageMetadata(detected.normalizedUrl, detected.platform);
       const directParsed = scraped.structuredTracks ?? [];
 
       const hasDirectTracks = directParsed.length >= 2;
+
+      // Fast-path: When real timestamped tracks were already extracted from chapters/description/Mixcloud,
+      // return them immediately at ZERO Gemini quota cost!
+      if (hasDirectTracks) {
+        const tracks = hydrateParsedTracks(directParsed);
+        const durationSec =
+          scraped.durationSec ||
+          (tracks[tracks.length - 1]?.timestampSec ?? 0) + 270;
+        const session: MixSession = {
+          id: `mix-${Date.now()}`,
+          title: scraped.title || 'Sesión DJ extraída del enlace',
+          djName: scraped.author || detected.label,
+          platform: detected.platform,
+          sourceUrl: detected.normalizedUrl,
+          durationSec,
+          durationLabel: formatTimestamp(durationSec),
+          avgBpm: 128,
+          dominantGenre: 'Club / DJ Set',
+          analyzedAt: new Date().toISOString(),
+          summary: `Tracklist real extraída directamente de ${detected.label} (${tracks.length} temas · sin gastar cuota de IA).`,
+          tracks,
+          sources: [{ title: scraped.title || detected.label, uri: detected.normalizedUrl }],
+        };
+        return res.json({ session });
+      }
 
       const prompt = [
         `Eres un archivista forense de 1001Tracklists, MixesDB, Beatport y Discogs, además de profesor de cabina DJ underground.`,
@@ -675,6 +780,11 @@ export function createApiApp(): express.Express {
 
         const friendly = formatFriendlyApiError(aiErr);
         console.error('Error in /api/analyze-url:', aiErr);
+        if (friendly.status === 429 && !scraped.description) {
+          return res.status(429).json({
+            error: `Esta publicación de ${detected.label} no tiene tracklist escrito en su descripción y tu clave gratuita de Gemini está sin cuota. Truco 100% gratis: descarga/sube el archivo MP3/WAV en la pestaña "Subir audio directo" para identificar los temas con ACRCloud sin gastar cuota de Gemini.`,
+          });
+        }
         return res.status(friendly.status).json({ error: friendly.message });
       }
 
@@ -769,7 +879,19 @@ export function createApiApp(): express.Express {
         });
       }
 
-      // FALLBACK: Gemini audio listening with STRICT ANTI-HALLUCINATION guardrails
+      // ZERO-GEMINI-COST FAST PATH:
+      // When ACRCloud or AudD is configured, NEVER burn 15-35 Gemini Audio API calls on unmatched
+      // transitions/intros (which would exhaust free Gemini quota on a single uploaded DJ set!).
+      if (fpResult.provider) {
+        return res.json({
+          tracks: [],
+          fingerprintProvider: fpResult.provider,
+          fingerprintStatusCode: fpResult.statusCode,
+          fingerprintDiagnostic: fpResult.diagnostic,
+        });
+      }
+
+      // FALLBACK (only when no acoustic fingerprint provider is configured): Gemini audio listening
       const ai = getGeminiClient();
       const base64Audio = file ? file.buffer.toString('base64') : bodyBase64;
 
@@ -906,6 +1028,21 @@ export function createApiApp(): express.Express {
       );
 
       const fingerprintedCount = candidates.filter((c) => Boolean(c.fingerprintProvider)).length;
+      const unverifiedWithLyrics = candidates.filter(
+        (c) => !c.fingerprintProvider && Boolean(c.heardLyrics)
+      ).length;
+
+      // ZERO-GEMINI-COST FAST PATH:
+      // If tracks are already verified by ACRCloud/AudD and there are no unverified vocal lyrics to search,
+      // return the verified tracklist immediately without spending any Gemini API quota!
+      if (fingerprintedCount > 0 && unverifiedWithLyrics === 0) {
+        return res.json({
+          session: {
+            ...fallbackSession,
+            summary: `Tracklist verificada por huella acústica real (${fingerprintedCount} temas confirmados · 0 cuota de Gemini usada).`,
+          },
+        });
+      }
 
       try {
         const ai = getGeminiClient();
