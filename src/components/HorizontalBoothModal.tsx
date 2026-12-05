@@ -40,6 +40,7 @@ interface HorizontalBoothModalProps {
   onResetPitch: (deckId: DeckId) => void;
   onTogglePitchRange: (deckId: DeckId) => void;
   onPitchBend: (deckId: DeckId, deltaSec: number) => void;
+  onTempBend?: (deckId: DeckId, bendPercent: number) => void;
   onSeek: (deckId: DeckId, targetSec: number) => void;
   onHotCue: (deckId: DeckId, slot: number) => void;
   onClearHotCue: (deckId: DeckId, slot: number) => void;
@@ -79,6 +80,7 @@ export const HorizontalBoothModal: React.FC<HorizontalBoothModalProps> = ({
   onResetPitch,
   onTogglePitchRange,
   onPitchBend,
+  onTempBend,
   onSeek,
   onHotCue,
   onClearHotCue,
@@ -263,8 +265,18 @@ export const HorizontalBoothModal: React.FC<HorizontalBoothModalProps> = ({
             {coachEnabled && advice.phase === 'drop_now' && (
               <button
                 type="button"
-                onClick={() => onTogglePlay(advice.incomingDeck)}
-                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded bg-[#F59E0B] px-2 py-0.5 text-[10px] font-extrabold text-[#121218]"
+                onPointerDown={(e) => {
+                  if (e.button !== 0 && e.pointerType === 'mouse') return;
+                  e.preventDefault();
+                  onTogglePlay(advice.incomingDeck);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onTogglePlay(advice.incomingDeck);
+                  }
+                }}
+                className="inline-flex shrink-0 cursor-pointer touch-manipulation items-center gap-1 rounded bg-[#F59E0B] px-2 py-0.5 text-[10px] font-extrabold text-[#121218]"
               >
                 <Play className="h-3 w-3" aria-hidden="true" />
                 ¡SOLTAR {advice.incomingDeck}!
@@ -325,6 +337,7 @@ export const HorizontalBoothModal: React.FC<HorizontalBoothModalProps> = ({
             onResetPitch={onResetPitch}
             onTogglePitchRange={onTogglePitchRange}
             onPitchBend={onPitchBend}
+            onTempBend={onTempBend}
             onSeek={onSeek}
             onHotCue={onHotCue}
             onClearHotCue={onClearHotCue}

@@ -99,13 +99,18 @@ export const PioneerJogDeck: React.FC<PioneerJogDeckProps> = ({
         >
           {/* Touch-Sensitive Brushed Jog Top Plate */}
           <div
-            onClick={() => deck.track && onTogglePlay(deck.id)}
+            onPointerDown={(e) => {
+              if (e.button !== 0 && e.pointerType === 'mouse') return;
+              if (!deck.track) return;
+              e.preventDefault();
+              onTogglePlay(deck.id);
+            }}
             title={
               deck.track
-                ? 'Clic en el Jog CDJ-3000 para Play / Pause'
+                ? 'Toca el Jog CDJ-3000 para Play / Pause instantáneo'
                 : 'Arrastra un tema al CDJ-3000'
             }
-            className="pioneer-jog-platter relative flex h-full w-full cursor-pointer items-center justify-center rounded-full border border-white/12"
+            className="pioneer-jog-platter relative flex h-full w-full cursor-pointer touch-manipulation items-center justify-center rounded-full border border-white/12"
           >
             {/* Rotating Playhead Marker Ring */}
             <div

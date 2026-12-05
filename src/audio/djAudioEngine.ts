@@ -31,6 +31,7 @@ interface DeckAudioRuntime {
   currentTime: number;
   duration: number;
   pitchPercent: number;
+  tempBendPercent: number;
   loopBeats: 0 | 4 | 8 | 16;
   loopStartSec: number;
   stepIndex: number;
@@ -109,6 +110,7 @@ class DjAudioEngine {
       currentTime: 0,
       duration: 240,
       pitchPercent: 0,
+      tempBendPercent: 0,
       loopBeats: 0,
       loopStartSec: 0,
       stepIndex: 0,
@@ -116,6 +118,18 @@ class DjAudioEngine {
       seed: id === 'A' ? 101 : 202,
       waveformPeaks: generateProceduralWaveform(id === 'A' ? 101 : 202, 7),
     };
+  }
+
+  /**
+   * Pre-warms and resumes the Web Audio API context on the first touch/click anywhere
+   * in the booth so pressing PLAY on the orange SOLTAR mark fires with zero audio latency.
+   */
+  public warmUp(): void {
+    this.ensureContext();
+  }
+
+  private getEffectivePitchPercent(deck: DeckAudioRuntime): number {
+    return deck.pitchPercent + deck.tempBendPercent;
   }
 
   private ensureContext(): AudioContext | null {
@@ -253,9 +267,10 @@ class DjAudioEngine {
 
     deck.track = track;
     deck.buffer = audioBuffer ?? null;
-    deck.seed = hashSeed(`${track.artist}-${track.title}-${track.bpm}`);
+    deck.seed = hashSeed(`${track.id}-${track.artist}-${track.title}-${track.bpm}`);
     deck.offsetSec = Math.max(0, startOffsetSec);
     deck.currentTime = deck.offsetSec;
+    deck.tempBendPercent = 0;
     deck.stepIndex = 0;
     deck.loopBeats = 0;
 
@@ -296,13 +311,13 @@ class DjAudioEngine {
       deck.isPlaying = true;
       if (ctx) {
         deck.startAudioTime = ctx.currentTime;
-        deck.nextStepTime = ctx.currentTime + 0.03;
       }
       this.startDeckPlayback(deckId);
     } else if (!shouldPlay && deck.isPlaying) {
       deck.currentTime = this.getDeckTime(deckId);
       deck.offsetSec = deck.currentTime;
       deck.isPlaying = false;
+      deck.tempBendPercent = 0;
       this.stopBufferSource(deck);
     }
   }
@@ -314,19 +329,31 @@ class DjAudioEngine {
 
     this.stopBufferSource(deck);
 
+    const effectivePitch = this.getEffectivePitchPercent(deck);
+
     if (deck.buffer) {
       const source = ctx.createBufferSource();
       source.buffer = deck.buffer;
-      source.playbackRate.value = Math.max(0.5, 1 + deck.pitchPercent / 100);
+      source.playbackRate.value = Math.max(0.5, 1 + effectivePitch / 100);
       source.loop = true;
       source.connect(deck.nodes.input);
       const startPos = deck.offsetSec % Math.max(1, deck.buffer.duration);
-      source.start(0, startPos);
+      source.start(ctx.currentTime, startPos);
       deck.bufferSource = source;
       deck.startAudioTime = ctx.currentTime;
-    } else {
-      deck.startAudioTime = ctx.currentTime;
-      deck.nextStepTime = ctx.currentTime + 0.02;
+    } else if (deck.track) {
+      // Zero-latency instant downbeat trigger: fire the first step immediately (< 5ms)
+      // instead of waiting for the next scheduler interval!
+      const effectiveBpm = calculateEffectiveBpm(deck.track.bpm, effectivePitch) || 128;
+      const stepDur = 60 / effectiveBpm / 4;
+      const startStep =
+        deck.offsetSec < 0.25 ? 0 : Math.floor(deck.offsetSec / stepDur) % 16;
+      const fireAt = ctx.currentTime + 0.004;
+      deck.startAudioTime = fireAt;
+      deck.stepIndex = startStep;
+      this.scheduleSynthStep(deck, deck.stepIndex, fireAt, stepDur);
+      deck.stepIndex = (deck.stepIndex + 1) % 16;
+      deck.nextStepTime = fireAt + stepDur;
     }
   }
 
@@ -352,10 +379,35 @@ class DjAudioEngine {
     }
     deck.pitchPercent = pitchPercent;
     if (deck.bufferSource && this.ctx) {
+      const eff = this.getEffectivePitchPercent(deck);
       deck.bufferSource.playbackRate.setTargetAtTime(
-        Math.max(0.5, 1 + pitchPercent / 100),
+        Math.max(0.5, 1 + eff / 100),
         this.ctx.currentTime,
-        0.02
+        0.015
+      );
+    }
+  }
+
+  /**
+   * Smooth live DJ pitch-bend while holding '-' (brake) or '+' (push forward).
+   * Releases cleanly back to the exact fader pitch when the button is lifted.
+   */
+  public setTempBend(deckId: DeckId, bendPercent: number): void {
+    const deck = this.decks[deckId];
+    if (deck.tempBendPercent === bendPercent) return;
+    if (deck.isPlaying) {
+      deck.offsetSec = this.getDeckTime(deckId);
+      if (this.ctx) {
+        deck.startAudioTime = this.ctx.currentTime;
+      }
+    }
+    deck.tempBendPercent = bendPercent;
+    if (deck.bufferSource && this.ctx) {
+      const eff = this.getEffectivePitchPercent(deck);
+      deck.bufferSource.playbackRate.setTargetAtTime(
+        Math.max(0.5, 1 + eff / 100),
+        this.ctx.currentTime,
+        0.012
       );
     }
   }
@@ -370,9 +422,27 @@ class DjAudioEngine {
     }
   }
 
+  /**
+   * Tactile single-tap beat nudge:
+   * - Positive deltaSec ('+'): pulls the track/beat slightly FORWARD (adelantar un golpe).
+   * - Negative deltaSec ('-'): holds the track/beat slightly BACK (frenar un golpe).
+   */
   public nudge(deckId: DeckId, deltaSec: number): void {
+    const deck = this.decks[deckId];
     const nowTime = this.getDeckTime(deckId);
-    this.seek(deckId, nowTime + deltaSec);
+    const nextSec = Math.max(0, Math.min(deck.duration, nowTime + deltaSec));
+
+    if (deck.buffer || !deck.isPlaying || !this.ctx) {
+      this.seek(deckId, nextSec);
+      return;
+    }
+
+    // For active synth decks, shift BOTH the timeline position AND the exact upcoming beat phase
+    // without cutting off sound or resetting the bar!
+    deck.offsetSec = nextSec;
+    deck.currentTime = nextSec;
+    deck.startAudioTime = this.ctx.currentTime;
+    deck.nextStepTime = Math.max(this.ctx.currentTime + 0.004, deck.nextStepTime - deltaSec);
   }
 
   public setLoop(deckId: DeckId, beats: 0 | 4 | 8 | 16): void {
@@ -496,12 +566,12 @@ class DjAudioEngine {
     if (!deck.isPlaying || !this.ctx) {
       return deck.currentTime;
     }
-    const rate = Math.max(0.5, 1 + deck.pitchPercent / 100);
-    const elapsed = (this.ctx.currentTime - deck.startAudioTime) * rate;
+    const rate = Math.max(0.5, 1 + this.getEffectivePitchPercent(deck) / 100);
+    const elapsed = Math.max(0, (this.ctx.currentTime - deck.startAudioTime) * rate);
     let t = deck.offsetSec + elapsed;
 
     if (deck.loopBeats > 0 && deck.track) {
-      const bpm = calculateEffectiveBpm(deck.track.bpm, deck.pitchPercent) || 128;
+      const bpm = calculateEffectiveBpm(deck.track.bpm, this.getEffectivePitchPercent(deck)) || 128;
       const loopLen = (60 / bpm) * deck.loopBeats;
       if (t >= deck.loopStartSec + loopLen) {
         t = deck.loopStartSec + ((t - deck.loopStartSec) % loopLen);
@@ -543,16 +613,17 @@ class DjAudioEngine {
     if (this.schedulerId !== null) return;
     this.schedulerId = window.setInterval(() => {
       if (!this.ctx || this.ctx.state !== 'running') return;
-      const lookahead = 0.11;
+      const lookahead = 0.065;
       (['A', 'B'] as DeckId[]).forEach((id) => {
         const deck = this.decks[id];
         if (!deck.isPlaying || !deck.track || deck.buffer || !deck.nodes) return;
 
-        const effectiveBpm = calculateEffectiveBpm(deck.track.bpm, deck.pitchPercent) || 128;
+        const effectiveBpm =
+          calculateEffectiveBpm(deck.track.bpm, this.getEffectivePitchPercent(deck)) || 128;
         const stepDur = 60 / effectiveBpm / 4; // 16th-note resolution
 
-        if (deck.nextStepTime < this.ctx!.currentTime - 0.15) {
-          deck.nextStepTime = this.ctx!.currentTime + 0.02;
+        if (deck.nextStepTime < this.ctx!.currentTime - 0.12) {
+          deck.nextStepTime = this.ctx!.currentTime + 0.008;
         }
 
         while (deck.nextStepTime < this.ctx!.currentTime + lookahead) {
@@ -561,7 +632,7 @@ class DjAudioEngine {
           deck.stepIndex = (deck.stepIndex + 1) % 16;
         }
       });
-    }, 25);
+    }, 12);
   }
 
   private scheduleSynthStep(
@@ -572,42 +643,63 @@ class DjAudioEngine {
   ): void {
     if (!this.ctx || !deck.nodes || !deck.track) return;
     const dest = deck.nodes.input;
-    const rootFreq = camelotToRootFreq(deck.track.camelotKey);
+    const seed = deck.seed;
+    const grooveStyle = seed % 6; // 6 distinct club characters so every track sounds unique
+    const semitoneRootOffset = ((seed >> 3) % 7) - 3; // Transpose root subtly per track seed
+    const baseCamelotFreq = camelotToRootFreq(deck.track.camelotKey);
+    const rootFreq = baseCamelotFreq * Math.pow(2, semitoneRootOffset / 12);
     const energy = deck.track.energy;
     const genreLower = deck.track.genre.toLowerCase();
-    const isAcid = genreLower.includes('acid') || genreLower.includes('electro');
-    const isMinimal = genreLower.includes('minimal') || genreLower.includes('deep');
-    const patternVariant = deck.seed % 4;
+    const isAcid = grooveStyle === 1 || genreLower.includes('acid') || genreLower.includes('electro');
+    const isBreak = grooveStyle === 4 || genreLower.includes('break') || genreLower.includes('garage');
+    const isIndie = grooveStyle === 3 || genreLower.includes('indie') || genreLower.includes('rock') || genreLower.includes('disco');
+    const isHouse = grooveStyle === 2 || genreLower.includes('house') || genreLower.includes('deep');
+    const isMelodic = grooveStyle === 5 || genreLower.includes('melodic') || genreLower.includes('trance');
+    const patternVariant = (seed >> 5) % 4;
 
-    // 1. Club Kick on 4-on-the-floor (or electro syncopation)
-    const kickHit = isAcid && patternVariant === 0
-      ? step === 0 || step === 6 || step === 10
-      : step % 4 === 0;
+    // 1. Kick Drum (character tailored to groove style)
+    const kickHit = isBreak
+      ? step === 0 || step === 6 || step === 10 || (patternVariant === 3 && step === 14)
+      : isIndie && patternVariant === 1
+        ? step === 0 || step === 4 || step === 8 || step === 10 || step === 12
+        : step % 4 === 0;
     if (kickHit) {
       const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
       osc.type = 'sine';
-      osc.frequency.setValueAtTime(isMinimal ? 118 : 145, time);
-      osc.frequency.exponentialRampToValueAtTime(42, time + 0.09);
-      gain.gain.setValueAtTime(0.55, time);
-      gain.gain.exponentialRampToValueAtTime(0.001, time + (isMinimal ? 0.2 : 0.28));
+      const kickStartHz = isHouse ? 128 : isAcid ? 165 : isIndie ? 115 : 148;
+      const kickEndHz = isHouse ? 48 : isIndie ? 52 : 40;
+      osc.frequency.setValueAtTime(kickStartHz, time);
+      osc.frequency.exponentialRampToValueAtTime(kickEndHz, time + (isIndie ? 0.07 : 0.095));
+      gain.gain.setValueAtTime(0.56, time);
+      gain.gain.exponentialRampToValueAtTime(0.001, time + (isHouse ? 0.22 : 0.28));
       osc.connect(gain);
       gain.connect(dest);
       osc.start(time);
       osc.stop(time + 0.3);
     }
 
-    // 2. Offbeat Open / Closed Hi-Hat
-    if (this.noiseBuffer && (step % 4 === 2 || (energy >= 8 && step % 2 === 1))) {
+    // 2. Hi-Hat / Shaker pattern
+    const hatPattern =
+      grooveStyle === 0
+        ? step % 4 === 2 || (energy >= 7 && step % 2 === 1)
+        : grooveStyle === 2
+          ? step % 4 === 2 || step === 7 || step === 15
+          : grooveStyle === 3
+            ? step % 2 === 0
+            : grooveStyle === 4
+              ? step % 2 === 1 || step === 14
+              : step % 4 === 2 || step === 3 || step === 11;
+    if (this.noiseBuffer && hatPattern) {
       const isOpen = step % 4 === 2;
       const noise = this.ctx.createBufferSource();
       noise.buffer = this.noiseBuffer;
       const hp = this.ctx.createBiquadFilter();
       hp.type = 'highpass';
-      hp.frequency.value = isOpen ? 6800 : 9500;
+      hp.frequency.value = isOpen ? (isIndie ? 5600 : 7000) : 9600;
       const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime(isOpen ? 0.14 : 0.06, time);
-      gain.gain.exponentialRampToValueAtTime(0.001, time + (isOpen ? 0.11 : 0.035));
+      gain.gain.setValueAtTime(isOpen ? 0.13 : 0.055, time);
+      gain.gain.exponentialRampToValueAtTime(0.001, time + (isOpen ? 0.11 : 0.032));
       noise.connect(hp);
       hp.connect(gain);
       gain.connect(dest);
@@ -615,79 +707,123 @@ class DjAudioEngine {
       noise.stop(time + 0.14);
     }
 
-    // 3. Club Clap on beats 2 & 4
-    if (this.noiseBuffer && (step === 4 || step === 12)) {
+    // 3. Snare / Clap / Rimshot
+    const clapHit = isBreak ? step === 4 || step === 12 || step === 15 : step === 4 || step === 12;
+    if (this.noiseBuffer && clapHit) {
       const noise = this.ctx.createBufferSource();
       noise.buffer = this.noiseBuffer;
       const bp = this.ctx.createBiquadFilter();
       bp.type = 'bandpass';
-      bp.frequency.value = 1450;
-      bp.Q.value = 1.6;
+      bp.frequency.value = isIndie ? 1950 : isHouse ? 1300 : 1550;
+      bp.Q.value = isIndie ? 1.1 : 1.8;
       const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime(0.13, time);
-      gain.gain.exponentialRampToValueAtTime(0.001, time + 0.12);
+      gain.gain.setValueAtTime(step === 15 ? 0.08 : 0.14, time);
+      gain.gain.exponentialRampToValueAtTime(0.001, time + (isIndie ? 0.16 : 0.12));
       noise.connect(bp);
       bp.connect(gain);
       gain.connect(dest);
       noise.start(time);
-      noise.stop(time + 0.14);
+      noise.stop(time + 0.18);
     }
 
-    // 4. Rolling Sub / Acid Bassline in exact Camelot root key
-    const bassSteps =
-      patternVariant === 0
-        ? [2, 6, 10, 14]
-        : patternVariant === 1
-          ? [0, 3, 6, 11, 14]
-          : patternVariant === 2
-            ? [2, 5, 8, 11, 14]
-            : [1, 2, 6, 9, 14];
-    if (bassSteps.includes(step)) {
+    // 4. Signature Bassline (6 distinct rhythmic & harmonic basslines)
+    const bassPatterns: number[][] = [
+      [2, 6, 10, 14], // Driving off-beat techno
+      [0, 3, 6, 9, 11, 14], // Acid 303 rolling
+      [0, 3, 6, 10, 13], // Deep House organ bounce
+      [0, 2, 4, 7, 8, 10, 12, 14], // Indie / Disco 8th-note bass
+      [0, 3, 8, 11, 14], // UK Garage / Breakbeat sub
+      [0, 2, 3, 6, 8, 10, 11, 14], // Progressive rolling 16ths
+    ];
+    const activeBassSteps = bassPatterns[grooveStyle];
+    if (activeBassSteps.includes(step)) {
       const osc = this.ctx.createOscillator();
       const filter = this.ctx.createBiquadFilter();
       const gain = this.ctx.createGain();
-      osc.type = isAcid ? 'sawtooth' : 'triangle';
-      const semitoneShift = step === 14 ? 3 : step === 10 ? 7 : 0;
+      osc.type = isAcid ? 'sawtooth' : isHouse ? 'sine' : isIndie ? 'square' : 'triangle';
+
+      const minorThird = deck.track.camelotKey.endsWith('A') ? 3 : 4;
+      const noteMap =
+        patternVariant === 0
+          ? [0, 0, minorThird, 7]
+          : patternVariant === 1
+            ? [0, 5, 7, 10]
+            : patternVariant === 2
+              ? [0, minorThird, 5, 7]
+              : [0, 7, 5, minorThird];
+      const semitoneShift = noteMap[Math.floor(step / 4) % noteMap.length];
       const freq = rootFreq * Math.pow(2, semitoneShift / 12);
       osc.frequency.setValueAtTime(freq, time);
 
       filter.type = 'lowpass';
-      filter.Q.value = isAcid ? 8.5 : 2.2;
-      filter.frequency.setValueAtTime(isAcid ? 950 : 340, time);
-      filter.frequency.exponentialRampToValueAtTime(140, time + stepDur * 1.4);
+      filter.Q.value = isAcid ? 10 : isIndie ? 3.5 : 2.2;
+      filter.frequency.setValueAtTime(isAcid ? 1250 : isIndie ? 780 : isHouse ? 280 : 420, time);
+      filter.frequency.exponentialRampToValueAtTime(135, time + stepDur * 1.4);
 
-      gain.gain.setValueAtTime(0.24, time);
+      gain.gain.setValueAtTime(isHouse ? 0.3 : 0.22, time);
       gain.gain.exponentialRampToValueAtTime(0.001, time + stepDur * 1.5);
 
       osc.connect(filter);
       filter.connect(gain);
       gain.connect(dest);
       osc.start(time);
-      osc.stop(time + stepDur * 1.6);
+      osc.stop(time + stepDur * 1.65);
     }
 
-    // 5. Dub Techno / Deep House Chord Stab
-    const stabStep = patternVariant % 2 === 0 ? 3 : 10;
-    if (step === stabStep) {
+    // 5. Melodic Hook / Chord Stab (unique timbre & rhythm per track)
+    const hookPatterns: number[][] = [
+      [3, 11], // Dub Techno stabs
+      [0, 6, 12], // Acid counter-pluck
+      [0, 3, 6, 10], // Classic House piano/organ chords
+      [0, 4, 6, 10, 14], // Indie/Nu-Disco bright synth riff
+      [2, 10, 13], // UK Garage chord hits
+      [0, 2, 4, 7, 8, 10, 12, 15], // Melodic Techno arpeggio
+    ];
+    const activeHookSteps = hookPatterns[grooveStyle];
+    if (activeHookSteps.includes(step)) {
       const minorThird = deck.track.camelotKey.endsWith('A') ? 3 : 4;
-      const intervals = [0, minorThird, 7];
-      intervals.forEach((semi) => {
-        const osc = this.ctx!.createOscillator();
-        const lp = this.ctx!.createBiquadFilter();
-        const gain = this.ctx!.createGain();
-        osc.type = 'sawtooth';
-        osc.frequency.setValueAtTime(rootFreq * 4 * Math.pow(2, semi / 12), time);
+      const chordIntervals = isMelodic || isIndie
+        ? [0, minorThird, 7, 12][(step + patternVariant) % 4]
+        : null;
+
+      if (chordIntervals !== null) {
+        // Single-note melodic riff / arpeggio
+        const osc = this.ctx.createOscillator();
+        const lp = this.ctx.createBiquadFilter();
+        const gain = this.ctx.createGain();
+        osc.type = isIndie ? 'triangle' : 'sawtooth';
+        osc.frequency.setValueAtTime(rootFreq * 4 * Math.pow(2, chordIntervals / 12), time);
         lp.type = 'lowpass';
-        lp.frequency.setValueAtTime(1600, time);
-        lp.frequency.exponentialRampToValueAtTime(280, time + 0.24);
-        gain.gain.setValueAtTime(0.045, time);
-        gain.gain.exponentialRampToValueAtTime(0.0008, time + 0.26);
+        lp.frequency.setValueAtTime(isIndie ? 2600 : 2100, time);
+        lp.frequency.exponentialRampToValueAtTime(380, time + 0.19);
+        gain.gain.setValueAtTime(0.075, time);
+        gain.gain.exponentialRampToValueAtTime(0.0008, time + 0.21);
         osc.connect(lp);
         lp.connect(gain);
         gain.connect(dest);
         osc.start(time);
-        osc.stop(time + 0.28);
-      });
+        osc.stop(time + 0.23);
+      } else {
+        // 3-note chord stab
+        const intervals = [0, minorThird, 7];
+        intervals.forEach((semi) => {
+          const osc = this.ctx!.createOscillator();
+          const lp = this.ctx!.createBiquadFilter();
+          const gain = this.ctx!.createGain();
+          osc.type = isHouse ? 'triangle' : 'sawtooth';
+          osc.frequency.setValueAtTime(rootFreq * 4 * Math.pow(2, semi / 12), time);
+          lp.type = 'lowpass';
+          lp.frequency.setValueAtTime(isHouse ? 1900 : 1450, time);
+          lp.frequency.exponentialRampToValueAtTime(280, time + 0.22);
+          gain.gain.setValueAtTime(0.048, time);
+          gain.gain.exponentialRampToValueAtTime(0.0008, time + 0.25);
+          osc.connect(lp);
+          lp.connect(gain);
+          gain.connect(dest);
+          osc.start(time);
+          osc.stop(time + 0.27);
+        });
+      }
     }
   }
 }

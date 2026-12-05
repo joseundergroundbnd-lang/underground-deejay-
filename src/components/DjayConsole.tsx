@@ -46,6 +46,7 @@ interface DjayConsoleProps {
   onResetPitch: (deckId: DeckId) => void;
   onTogglePitchRange: (deckId: DeckId) => void;
   onPitchBend: (deckId: DeckId, deltaSec: number) => void;
+  onTempBend?: (deckId: DeckId, bendPercent: number) => void;
   onSeek: (deckId: DeckId, targetSec: number) => void;
   onHotCue: (deckId: DeckId, slot: number) => void;
   onClearHotCue: (deckId: DeckId, slot: number) => void;
@@ -277,9 +278,14 @@ const SpinningPlatter: React.FC<SpinningPlatterProps> = ({
 
         <div
           ref={discRef}
-          onClick={() => deck.track && onTogglePlay(deck.id)}
-          title={deck.track ? 'Clic para Play / Pause en el plato' : 'Arrastra un tema aquí'}
-          className="vinyl-grooves relative flex h-[90%] w-[90%] cursor-pointer items-center justify-center rounded-full border border-white/10 will-change-transform"
+          onPointerDown={(e) => {
+            if (e.button !== 0 && e.pointerType === 'mouse') return;
+            if (!deck.track) return;
+            e.preventDefault();
+            onTogglePlay(deck.id);
+          }}
+          title={deck.track ? 'Toca para Play / Pause instantáneo en el plato' : 'Arrastra un tema aquí'}
+          className="vinyl-grooves relative flex h-[90%] w-[90%] cursor-pointer touch-manipulation items-center justify-center rounded-full border border-white/10 will-change-transform"
         >
           <div
             className="absolute top-1.5 left-1/2 h-3 w-1 -translate-x-1/2 rounded-full"
@@ -350,6 +356,7 @@ export const DjayConsole: React.FC<DjayConsoleProps> = ({
   onResetPitch,
   onTogglePitchRange,
   onPitchBend,
+  onTempBend,
   onSeek,
   onHotCue,
   onClearHotCue,
@@ -363,9 +370,77 @@ export const DjayConsole: React.FC<DjayConsoleProps> = ({
 }) => {
   const [dragDeck, setDragDeck] = useState<DeckId | null>(null);
   const [loopSteps, setLoopSteps] = useState<Record<DeckId, 4 | 8 | 16>>({ A: 4, B: 4 });
+  const [activeBend, setActiveBend] = useState<Record<DeckId, -1 | 0 | 1>>({ A: 0, B: 0 });
+  const bendPressRef = useRef<
+    Record<DeckId, { active: boolean; holding: boolean; dir: -1 | 1; timer: number | null }>
+  >({
+    A: { active: false, holding: false, dir: 1, timer: null },
+    B: { active: false, holding: false, dir: 1, timer: null },
+  });
   const verticalWaveRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputA = useRef<HTMLInputElement | null>(null);
   const fileInputB = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const refMap = bendPressRef.current;
+    return () => {
+      (['A', 'B'] as DeckId[]).forEach((id) => {
+        if (refMap[id].timer !== null) {
+          window.clearTimeout(refMap[id].timer);
+          refMap[id].timer = null;
+        }
+        if (refMap[id].holding) {
+          onTempBend?.(id, 0);
+        }
+      });
+    };
+  }, [onTempBend]);
+
+  const handleBendDown = (deckId: DeckId, dir: -1 | 1) => (e: React.PointerEvent) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.preventDefault();
+    djAudioEngine.warmUp();
+
+    const state = bendPressRef.current[deckId];
+    if (state.timer !== null) {
+      window.clearTimeout(state.timer);
+      state.timer = null;
+    }
+    state.active = true;
+    state.holding = false;
+    state.dir = dir;
+
+    state.timer = window.setTimeout(() => {
+      state.timer = null;
+      if (!state.active) return;
+      state.holding = true;
+      setActiveBend((prev) => ({ ...prev, [deckId]: dir }));
+      onTempBend?.(deckId, dir * 6);
+    }, 140);
+  };
+
+  const handleBendEnd = (deckId: DeckId, isCancel = false) => () => {
+    const state = bendPressRef.current[deckId];
+    if (!state.active) return;
+
+    if (state.timer !== null) {
+      window.clearTimeout(state.timer);
+      state.timer = null;
+    }
+
+    const wasHolding = state.holding;
+    const dir = state.dir;
+    state.active = false;
+    state.holding = false;
+
+    if (wasHolding) {
+      setActiveBend((prev) => ({ ...prev, [deckId]: 0 }));
+      onTempBend?.(deckId, 0);
+    } else if (!isCancel) {
+      // Quick tap: crisp ±45ms beat nudge (frenar o adelantar un golpe)
+      onPitchBend(deckId, dir * 0.045);
+    }
+  };
 
   const isPioneer = hardwareMode === 'pioneer';
 
@@ -594,11 +669,26 @@ export const DjayConsole: React.FC<DjayConsoleProps> = ({
         <div className="flex items-center gap-0.5">
           <button
             type="button"
+            title="Toque: frenar un golpe · Mantener: frenar plato (-6%)"
             aria-label={`Frenar plato Deck ${deck.id}`}
-            onClick={() => onPitchBend(deck.id, -0.18)}
-            className="flex h-4 w-4 cursor-pointer items-center justify-center rounded border border-white/15 bg-[#181B22] font-mono text-[10px] text-neutral-300 hover:border-[#CCFF00]/60 hover:text-white"
+            disabled={!deck.track}
+            onPointerDown={handleBendDown(deck.id, -1)}
+            onPointerUp={handleBendEnd(deck.id, false)}
+            onPointerLeave={handleBendEnd(deck.id, true)}
+            onPointerCancel={handleBendEnd(deck.id, true)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onPitchBend(deck.id, -0.045);
+              }
+            }}
+            className={`flex h-5 w-5 cursor-pointer touch-manipulation items-center justify-center rounded border font-mono text-[11px] font-bold transition-colors disabled:opacity-40 ${
+              activeBend[deck.id] === -1
+                ? 'border-amber-400 bg-amber-400 text-[#121218]'
+                : 'border-white/15 bg-[#181B22] text-neutral-200 hover:border-amber-400/70 hover:text-white'
+            }`}
           >
-            -
+            −
           </button>
           <button
             type="button"
@@ -611,9 +701,24 @@ export const DjayConsole: React.FC<DjayConsoleProps> = ({
           </button>
           <button
             type="button"
+            title="Toque: adelantar un golpe · Mantener: acelerar plato (+6%)"
             aria-label={`Acelerar plato Deck ${deck.id}`}
-            onClick={() => onPitchBend(deck.id, 0.18)}
-            className="flex h-4 w-4 cursor-pointer items-center justify-center rounded border border-white/15 bg-[#181B22] font-mono text-[10px] text-neutral-300 hover:border-[#CCFF00]/60 hover:text-white"
+            disabled={!deck.track}
+            onPointerDown={handleBendDown(deck.id, 1)}
+            onPointerUp={handleBendEnd(deck.id, false)}
+            onPointerLeave={handleBendEnd(deck.id, true)}
+            onPointerCancel={handleBendEnd(deck.id, true)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onPitchBend(deck.id, 0.045);
+              }
+            }}
+            className={`flex h-5 w-5 cursor-pointer touch-manipulation items-center justify-center rounded border font-mono text-[11px] font-bold transition-colors disabled:opacity-40 ${
+              activeBend[deck.id] === 1
+                ? 'border-[#CCFF00] bg-[#CCFF00] text-[#121218]'
+                : 'border-white/15 bg-[#181B22] text-neutral-200 hover:border-[#CCFF00]/70 hover:text-white'
+            }`}
           >
             +
           </button>
@@ -728,16 +833,17 @@ export const DjayConsole: React.FC<DjayConsoleProps> = ({
     </div>
   );
 
-  /* Slim, crisp track Name + BPM + Scale readout tucked directly underneath each compact platter */
+  /* Slim, crisp track Name + BPM + Scale + Audio Source readout tucked directly underneath each compact platter */
   const renderDeckUnderReadout = (
     deck: DeckState,
     effectiveBpm: number,
     scale: ReturnType<typeof camelotToMusicalScale> | null,
-    accent: string
+    accent: string,
+    fileRef: React.RefObject<HTMLInputElement | null>
   ) => (
     <div
       data-testid={`deck-under-info-${deck.id}`}
-      className={`mt-1 w-full max-w-[230px] rounded border border-white/10 bg-[#090B0F] text-center ${
+      className={`mt-1 w-full max-w-[238px] rounded border border-white/10 bg-[#090B0F] text-center ${
         compact ? 'px-1.5 py-0.5' : 'px-2 py-1'
       }`}
     >
@@ -753,10 +859,28 @@ export const DjayConsole: React.FC<DjayConsoleProps> = ({
           {scale ? `${scale.shortKey} (${scale.spanishName} · ${scale.camelot})` : 'Escala --'}
         </span>
       </p>
+      {deck.track && !compact && (
+        <div className="mt-0.5 flex items-center justify-center">
+          {deck.hasRealAudio ? (
+            <span className="font-mono text-[8px] font-bold tracking-wide text-emerald-400">
+              ● AUDIO ORIGINAL CARGADO
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={() => fileRef.current?.click()}
+              title="Los enlaces de Mixcloud/YouTube no permiten descargar su audio; carga tu archivo MP3/WAV para escuchar la canción original"
+              className="cursor-pointer font-mono text-[8px] font-semibold text-amber-300/90 underline-offset-2 hover:text-[#CCFF00] hover:underline"
+            >
+              BEAT PRÁCTICA · Cargar MP3 para audio real
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 
-  /* Exact djay PRO mirrored bottom transport strip (Play on outer edge, 16 Beats jump next to crossfader) */
+  /* Exact djay PRO mirrored bottom transport strip (Play + Nudge -/+ on outer edge, 16 Beats jump next to crossfader) */
   const renderTransportStrip = (
     deck: DeckState,
     accent: string,
@@ -766,14 +890,96 @@ export const DjayConsole: React.FC<DjayConsoleProps> = ({
     const selectedBeats = loopSteps[deck.id];
     const loopActive = deck.loopBeats > 0;
 
+    const triggerInstantPlay = (e: React.PointerEvent) => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (!deck.track) return;
+      e.preventDefault();
+      djAudioEngine.warmUp();
+      onTogglePlay(deck.id);
+    };
+
+    const triggerInstantCue = (e: React.PointerEvent) => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (!deck.track) return;
+      e.preventDefault();
+      djAudioEngine.warmUp();
+      onSeek(deck.id, 0);
+    };
+
+    const nudgeButtons = (
+      <div
+        className="flex items-center gap-0.5 rounded-md border border-white/12 bg-[#0C0E12] p-0.5"
+        aria-label={`Ajuste fino de golpe Deck ${deck.id}`}
+      >
+        <button
+          type="button"
+          data-testid={`nudge-minus-${deck.id}`}
+          title="Toque: frenar un golpe (-45ms) · Mantener: frenar plato (-6%)"
+          aria-label={`Frenar golpe Deck ${deck.id}`}
+          disabled={!deck.track}
+          onPointerDown={handleBendDown(deck.id, -1)}
+          onPointerUp={handleBendEnd(deck.id, false)}
+          onPointerLeave={handleBendEnd(deck.id, true)}
+          onPointerCancel={handleBendEnd(deck.id, true)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onPitchBend(deck.id, -0.045);
+            }
+          }}
+          className={`flex cursor-pointer touch-manipulation items-center justify-center rounded border font-mono font-extrabold transition-colors disabled:opacity-40 ${
+            compact ? 'h-6 w-6 text-xs' : 'h-7 w-7 text-sm'
+          } ${
+            activeBend[deck.id] === -1
+              ? 'border-amber-400 bg-amber-400 text-[#121218] shadow-[0_0_8px_rgba(245,158,11,0.5)]'
+              : 'border-white/15 bg-[#161922] text-amber-300 hover:border-amber-400/70 hover:bg-amber-500/15'
+          }`}
+        >
+          −
+        </button>
+        <button
+          type="button"
+          data-testid={`nudge-plus-${deck.id}`}
+          title="Toque: adelantar un golpe (+45ms) · Mantener: acelerar plato (+6%)"
+          aria-label={`Adelantar golpe Deck ${deck.id}`}
+          disabled={!deck.track}
+          onPointerDown={handleBendDown(deck.id, 1)}
+          onPointerUp={handleBendEnd(deck.id, false)}
+          onPointerLeave={handleBendEnd(deck.id, true)}
+          onPointerCancel={handleBendEnd(deck.id, true)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onPitchBend(deck.id, 0.045);
+            }
+          }}
+          className={`flex cursor-pointer touch-manipulation items-center justify-center rounded border font-mono font-extrabold transition-colors disabled:opacity-40 ${
+            compact ? 'h-6 w-6 text-xs' : 'h-7 w-7 text-sm'
+          } ${
+            activeBend[deck.id] === 1
+              ? 'border-[#CCFF00] bg-[#CCFF00] text-[#121218] shadow-[0_0_8px_rgba(204,255,0,0.5)]'
+              : 'border-white/15 bg-[#161922] text-[#CCFF00] hover:border-[#CCFF00]/70 hover:bg-[#CCFF00]/15'
+          }`}
+        >
+          +
+        </button>
+      </div>
+    );
+
     const playCueGroup = isPioneer ? (
       <div className={`flex items-center gap-1 ${mirrored ? 'flex-row-reverse' : ''}`}>
         <button
           type="button"
           aria-label={`Volver al inicio Deck ${deck.id}`}
           disabled={!deck.track}
-          onClick={() => onSeek(deck.id, 0)}
-          className={`flex cursor-pointer items-center justify-center rounded-full border-2 border-amber-500/80 bg-[#15181F] font-mono font-extrabold text-amber-400 transition-all hover:border-amber-400 hover:bg-amber-500/15 disabled:opacity-40 ${
+          onPointerDown={triggerInstantCue}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onSeek(deck.id, 0);
+            }
+          }}
+          className={`flex cursor-pointer touch-manipulation items-center justify-center rounded-full border-2 border-amber-500/80 bg-[#15181F] font-mono font-extrabold text-amber-400 transition-all hover:border-amber-400 hover:bg-amber-500/15 active:scale-95 disabled:opacity-40 ${
             compact ? 'h-7 w-7 text-[8px]' : 'h-8 w-8 text-[9px]'
           }`}
         >
@@ -781,10 +987,17 @@ export const DjayConsole: React.FC<DjayConsoleProps> = ({
         </button>
         <button
           type="button"
+          data-testid={`play-deck-${deck.id}`}
           aria-label={deck.isPlaying ? `Pausar Deck ${deck.id}` : `Reproducir Deck ${deck.id}`}
           disabled={!deck.track}
-          onClick={() => onTogglePlay(deck.id)}
-          className={`flex cursor-pointer items-center justify-center rounded-full border-2 transition-all disabled:opacity-40 ${
+          onPointerDown={triggerInstantPlay}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onTogglePlay(deck.id);
+            }
+          }}
+          className={`flex cursor-pointer touch-manipulation items-center justify-center rounded-full border-2 transition-all active:scale-95 disabled:opacity-40 ${
             compact ? 'h-7 w-7' : 'h-8 w-8'
           } ${
             deck.isPlaying
@@ -798,16 +1011,24 @@ export const DjayConsole: React.FC<DjayConsoleProps> = ({
             <Play className="ml-0.5 h-3.5 w-3.5" aria-hidden="true" />
           )}
         </button>
+        {nudgeButtons}
       </div>
     ) : (
       <div className={`flex items-center gap-1 ${mirrored ? 'flex-row-reverse' : ''}`}>
         <button
           type="button"
+          data-testid={`play-deck-${deck.id}`}
           aria-label={deck.isPlaying ? `Pausar Deck ${deck.id}` : `Reproducir Deck ${deck.id}`}
           disabled={!deck.track}
-          onClick={() => onTogglePlay(deck.id)}
-          className={`inline-flex cursor-pointer items-center justify-center gap-1 rounded-md border font-bold tracking-wider transition-all disabled:opacity-40 ${
-            compact ? 'h-7 min-w-[38px] px-1.5 text-[10px]' : 'h-8 min-w-[54px] px-2.5 text-[11px]'
+          onPointerDown={triggerInstantPlay}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onTogglePlay(deck.id);
+            }
+          }}
+          className={`inline-flex cursor-pointer touch-manipulation items-center justify-center gap-1 rounded-md border font-bold tracking-wider transition-all active:scale-95 disabled:opacity-40 ${
+            compact ? 'h-7 min-w-[36px] px-1.5 text-[10px]' : 'h-8 min-w-[50px] px-2 text-[11px]'
           } ${
             deck.isPlaying
               ? 'border-[#22C55E] bg-[#22C55E] text-[#07090B] shadow-[0_0_10px_rgba(34,197,94,0.45)]'
@@ -826,14 +1047,21 @@ export const DjayConsole: React.FC<DjayConsoleProps> = ({
           type="button"
           aria-label={`Volver al inicio Deck ${deck.id}`}
           disabled={!deck.track}
-          onClick={() => onSeek(deck.id, 0)}
-          className={`inline-flex cursor-pointer items-center gap-0.5 rounded-md border border-white/15 bg-[#15181F] px-1.5 font-mono text-[9px] font-semibold text-neutral-300 hover:border-white/35 hover:text-white disabled:opacity-40 ${
+          onPointerDown={triggerInstantCue}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onSeek(deck.id, 0);
+            }
+          }}
+          className={`inline-flex cursor-pointer touch-manipulation items-center gap-0.5 rounded-md border border-white/15 bg-[#15181F] px-1.5 font-mono text-[9px] font-semibold text-neutral-300 hover:border-white/35 hover:text-white active:scale-95 disabled:opacity-40 ${
             compact ? 'h-7' : 'h-8'
           }`}
         >
           <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
           CUE
         </button>
+        {nudgeButtons}
       </div>
     );
 
@@ -1084,7 +1312,7 @@ export const DjayConsole: React.FC<DjayConsoleProps> = ({
                   onTogglePlay={onTogglePlay}
                 />
               )}
-              {renderDeckUnderReadout(deckA, bpmA, scaleA, '#CCFF00')}
+              {renderDeckUnderReadout(deckA, bpmA, scaleA, '#CCFF00', fileInputA)}
             </div>
 
             {/* Inner Left Mixer Strip right beside the central vertical waveforms: EQ1 | VU1 | FILTER+VOL1 */}
@@ -1225,7 +1453,7 @@ export const DjayConsole: React.FC<DjayConsoleProps> = ({
                   onTogglePlay={onTogglePlay}
                 />
               )}
-              {renderDeckUnderReadout(deckB, bpmB, scaleB, '#C084FC')}
+              {renderDeckUnderReadout(deckB, bpmB, scaleB, '#C084FC', fileInputB)}
             </div>
 
             {/* Outer Right SYNC + Pitch Slider */}

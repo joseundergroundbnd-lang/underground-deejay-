@@ -97,7 +97,95 @@ export function parseTracklistFromText(text: string): ParsedLineTrack[] {
     });
   }
 
+  if (found.length >= 2) {
+    return found.sort((a, b) => a.timestampSec - b.timestampSec);
+  }
+
+  // Fallback for Mixcloud/SoundCloud descriptions with numbered or "Artist - Title" lines without timestamps
+  const numberedRegex = /^\s*(?:\d{1,2}[.)\-]\s+|[-•*]\s+)?(.+?)\s+(?:-|–|—)\s+(.+?)\s*$/;
+  const untimed: Array<{ artist: string; title: string }> = [];
+  const seenUntimed = new Set<string>();
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.length < 6 || trimmed.length > 140) continue;
+    const lower = trimmed.toLowerCase();
+    if (
+      lower.includes('http://') ||
+      lower.includes('https://') ||
+      lower.startsWith('follow ') ||
+      lower.startsWith('sigue ') ||
+      lower.startsWith('instagram') ||
+      lower.startsWith('facebook') ||
+      lower.startsWith('twitter') ||
+      lower.startsWith('booking') ||
+      lower.startsWith('contact') ||
+      lower.startsWith('tracklist')
+    ) {
+      continue;
+    }
+
+    const m = trimmed.match(numberedRegex);
+    if (!m) continue;
+    const artist = cleanTitleSegment(m[1]);
+    const title = cleanTitleSegment(m[2]);
+    if (artist.length < 2 || title.length < 2 || artist.split(' ').length > 6) continue;
+
+    const key = `${artist.toLowerCase()}:${title.toLowerCase()}`;
+    if (seenUntimed.has(key)) continue;
+    seenUntimed.add(key);
+    untimed.push({ artist, title });
+  }
+
+  if (untimed.length >= 3) {
+    return untimed.map((item, idx) => {
+      const sec = idx * 210;
+      return {
+        timestamp: formatTimestamp(sec),
+        timestampSec: sec,
+        artist: item.artist,
+        title: item.title,
+      };
+    });
+  }
+
   return found.sort((a, b) => a.timestampSec - b.timestampSec);
+}
+
+/**
+ * Merges tracklists from multiple sources (e.g. Mixcloud API sections + description + JSON-LD)
+ * keeping the richest full set without dropping tracks when one source is only partial.
+ */
+export function mergeParsedTracklists(lists: ParsedLineTrack[][]): ParsedLineTrack[] {
+  const nonEmpty = lists.filter((l) => l.length > 0).sort((a, b) => b.length - a.length);
+  if (nonEmpty.length === 0) return [];
+
+  const merged: ParsedLineTrack[] = [];
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  for (const list of nonEmpty) {
+    for (const item of list) {
+      const itemKey = `${norm(item.artist)}:${norm(item.title)}`;
+      const duplicate = merged.some((existing) => {
+        const exKey = `${norm(existing.artist)}:${norm(existing.title)}`;
+        if (exKey === itemKey) return true;
+        if (
+          norm(existing.title).length >= 5 &&
+          norm(item.title).length >= 5 &&
+          (norm(existing.title).includes(norm(item.title)) ||
+            norm(item.title).includes(norm(existing.title)))
+        ) {
+          return true;
+        }
+        return false;
+      });
+      if (!duplicate) {
+        merged.push(item);
+      }
+    }
+  }
+
+  return merged.sort((a, b) => a.timestampSec - b.timestampSec);
 }
 
 /**
@@ -206,7 +294,8 @@ export function hydrateParsedTracks(
   defaultGenre = 'Electronic / Club',
   defaultBpm = 128
 ): TrackItem[] {
-  const camelotCycle = ['8A', '8A', '9A', '9A', '10A', '9A', '8A', '7A'];
+  const camelotCycle = ['8A', '9A', '10A', '10B', '11A', '9B', '7A', '6A'];
+  const bpmOffsets = [0, 1, -1, 2, 0, -2, 1, 2];
   return parsed.map((item, idx) => ({
     id: `ext-${Date.now()}-${idx + 1}`,
     position: idx + 1,
@@ -214,7 +303,7 @@ export function hydrateParsedTracks(
     timestampSec: item.timestampSec,
     artist: item.artist,
     title: item.title,
-    bpm: defaultBpm,
+    bpm: Math.max(85, Math.min(165, defaultBpm + bpmOffsets[idx % bpmOffsets.length])),
     camelotKey: camelotCycle[idx % camelotCycle.length],
     genre: defaultGenre,
     energy: Math.min(10, Math.max(5, 6 + Math.round(Math.sin(idx * 0.7) * 2 + 1))),

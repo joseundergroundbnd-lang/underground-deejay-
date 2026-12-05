@@ -5,6 +5,7 @@ import {
   extractYouTubeChaptersFromHtml,
   formatFriendlyApiError,
   hydrateParsedTracks,
+  mergeParsedTracklists,
   parseTracklistFromText,
 } from './tracklistParser';
 
@@ -80,3 +81,37 @@ test('extractJsonLdTracksFromHtml parses Schema.org track lists from DJ mix page
   assert.equal(tracks[1].artist, 'DVS1');
   assert.equal(tracks[1].timestamp, '05:10');
 });
+
+test('parseTracklistFromText falls back to numbered/bulleted Mixcloud descriptions without timestamps', () => {
+  const mixcloudDesc = `
+    Tracklist:
+    1. Maceo Plex - Conjure Superstar
+    2. Solomun - Home
+    3. Dixon - Transmoderna
+    4. Ame - Rej
+  `;
+  const parsed = parseTracklistFromText(mixcloudDesc);
+  assert.equal(parsed.length, 4);
+  assert.equal(parsed[0].artist, 'Maceo Plex');
+  assert.equal(parsed[0].title, 'Conjure Superstar');
+  assert.equal(parsed[3].artist, 'Ame');
+  assert.equal(parsed[3].title, 'Rej');
+});
+
+test('mergeParsedTracklists combines partial Mixcloud copyright sections with full description tracklist', () => {
+  const sections = [
+    { timestamp: '00:00', timestampSec: 0, artist: 'Ben Klock', title: 'Subzero' },
+    { timestamp: '12:00', timestampSec: 720, artist: 'DVS1', title: 'Black Russian' },
+  ];
+  const description = parseTracklistFromText(`
+    00:00 Ben Klock - Subzero
+    05:30 Rødhåd - Blindness
+    12:00 DVS1 - Black Russian
+    18:45 Freddy K - KEY 014
+  `);
+  const merged = mergeParsedTracklists([sections, description]);
+  assert.equal(merged.length, 4);
+  assert.equal(merged[1].artist, 'Rødhåd');
+  assert.equal(merged[3].artist, 'Freddy K');
+});
+

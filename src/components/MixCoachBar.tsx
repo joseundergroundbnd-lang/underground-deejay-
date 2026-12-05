@@ -127,8 +127,18 @@ export const MixCoachBar: React.FC<MixCoachBarProps> = ({
             <button
               type="button"
               data-testid="coach-release-now"
-              onClick={() => onReleaseIncomingDeck(advice.incomingDeck)}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#F59E0B] px-3.5 py-1.5 text-xs font-extrabold text-[#121218] shadow-[0_0_16px_rgba(245,158,11,0.5)] transition-transform hover:scale-[1.02]"
+              onPointerDown={(e) => {
+                if (e.button !== 0 && e.pointerType === 'mouse') return;
+                e.preventDefault();
+                onReleaseIncomingDeck(advice.incomingDeck);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onReleaseIncomingDeck(advice.incomingDeck);
+                }
+              }}
+              className="inline-flex cursor-pointer touch-manipulation items-center gap-1.5 rounded-lg bg-[#F59E0B] px-3.5 py-1.5 text-xs font-extrabold text-[#121218] shadow-[0_0_16px_rgba(245,158,11,0.5)] transition-transform hover:scale-[1.02] active:scale-[0.98]"
             >
               <Play className="h-3.5 w-3.5" aria-hidden="true" />
               <span>¡SOLTAR DECK {advice.incomingDeck} AHORA!</span>

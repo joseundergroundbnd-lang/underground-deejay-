@@ -279,26 +279,38 @@ export default function App() {
     djAudioEngine.applyMixerState(mixer);
   }, [mixer]);
 
-  // Lightweight playback clock & VU meter poll (only active while playing to avoid idle CPU load)
+  // Smooth 60fps requestAnimationFrame playback clock & VU meter sync (only active while playing)
   useEffect(() => {
     if (!deckA.isPlaying && !deckB.isPlaying) {
       setVuLevels({ A: 0, B: 0, master: 0 });
       return;
     }
 
-    const interval = window.setInterval(() => {
+    let rafId = 0;
+    let lastVuUpdate = 0;
+
+    const tick = (now: number) => {
       if (deckA.isPlaying) {
         const tA = djAudioEngine.getDeckTime('A');
-        setDeckA((prev) => ({ ...prev, currentTime: tA }));
+        setDeckA((prev) =>
+          Math.abs(prev.currentTime - tA) >= 0.004 ? { ...prev, currentTime: tA } : prev
+        );
       }
       if (deckB.isPlaying) {
         const tB = djAudioEngine.getDeckTime('B');
-        setDeckB((prev) => ({ ...prev, currentTime: tB }));
+        setDeckB((prev) =>
+          Math.abs(prev.currentTime - tB) >= 0.004 ? { ...prev, currentTime: tB } : prev
+        );
       }
-      setVuLevels(djAudioEngine.getMeterLevels());
-    }, 65);
+      if (now - lastVuUpdate >= 40) {
+        lastVuUpdate = now;
+        setVuLevels(djAudioEngine.getMeterLevels());
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
 
-    return () => window.clearInterval(interval);
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
   }, [deckA.isPlaying, deckB.isPlaying]);
 
   const savedTrackIds = useMemo(
@@ -369,14 +381,16 @@ export default function App() {
       const otherDeck = deckId === 'A' ? deckB : deckA;
       if (!targetDeck.track) return;
 
+      djAudioEngine.warmUp();
       const nextPlaying = !targetDeck.isPlaying;
       djAudioEngine.setPlaying(deckId, nextPlaying);
 
-      // Grade beginner timing when releasing incoming deck while outgoing deck is playing
+      // Grade beginner timing using LIVE Web Audio clock (not stale React state)
       if (nextPlaying && otherDeck.isPlaying && otherDeck.track) {
+        const liveOtherTime = djAudioEngine.getDeckTime(otherDeck.id);
         const otherBpm = calculateEffectiveBpm(otherDeck.track.bpm, otherDeck.pitchPercent);
         const markers = computeMixCueMarkers(otherDeck.track, otherDeck.duration, otherBpm);
-        const result = scoreDropTiming(otherDeck.currentTime, markers.mixOutSec, markers.beatSec);
+        const result = scoreDropTiming(liveOtherTime, markers.mixOutSec, markers.beatSec);
         setLastDropFeedback(result);
         showNotice(result.label);
       }
@@ -389,6 +403,10 @@ export default function App() {
     },
     [deckA, deckB, showNotice]
   );
+
+  const handleTempBend = useCallback((deckId: DeckId, bendPercent: number) => {
+    djAudioEngine.setTempBend(deckId, bendPercent);
+  }, []);
 
   const handlePitchChange = useCallback((deckId: DeckId, pitchPercent: number) => {
     const rounded = Math.round(pitchPercent * 10) / 10;
@@ -1084,7 +1102,11 @@ export default function App() {
 
         <div className="mx-auto max-w-[1440px] space-y-6 px-4 py-5 sm:px-6 lg:px-8">
           {/* Pro DJ Booth: Unified single-screen djay PRO-style Technics SL-1210 / Pioneer CDJ-3000 Console */}
-          <section id="cabina" className="scroll-mt-14 space-y-2">
+          <section
+            id="cabina"
+            onPointerDown={() => djAudioEngine.warmUp()}
+            className="scroll-mt-14 space-y-2"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2.5">
                 <div className="flex items-center gap-2">
@@ -1192,6 +1214,7 @@ export default function App() {
                 onResetPitch={handleResetPitch}
                 onTogglePitchRange={handleTogglePitchRange}
                 onPitchBend={handlePitchBend}
+                onTempBend={handleTempBend}
                 onSeek={handleSeek}
                 onHotCue={handleHotCue}
                 onClearHotCue={handleClearHotCue}
@@ -1290,6 +1313,7 @@ export default function App() {
         onResetPitch={handleResetPitch}
         onTogglePitchRange={handleTogglePitchRange}
         onPitchBend={handlePitchBend}
+        onTempBend={handleTempBend}
         onSeek={handleSeek}
         onHotCue={handleHotCue}
         onClearHotCue={handleClearHotCue}

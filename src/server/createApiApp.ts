@@ -13,6 +13,7 @@ import {
   extractYouTubeChaptersFromHtml,
   formatFriendlyApiError,
   hydrateParsedTracks,
+  mergeParsedTracklists,
   parseTracklistFromText,
   type ParsedLineTrack,
 } from '../utils/tracklistParser.ts';
@@ -60,6 +61,7 @@ interface ScrapedPageMetadata {
   title?: string;
   author?: string;
   description?: string;
+  genre?: string;
   durationSec?: number;
   structuredTracks?: ParsedLineTrack[];
   externalTracklistUrl?: string;
@@ -96,6 +98,7 @@ async function fetchPublicPageMetadata(
   platform: MixSession['platform']
 ): Promise<ScrapedPageMetadata> {
   const meta: ScrapedPageMetadata = {};
+  let mcSectionTracks: ParsedLineTrack[] = [];
 
   // 1. Fast oEmbed lookup for YouTube / SoundCloud / Mixcloud
   try {
@@ -108,14 +111,14 @@ async function fetchPublicPageMetadata(
       oembedUrl = `https://www.mixcloud.com/oembed/?url=${encodeURIComponent(url)}&format=json`;
     }
 
-    // 1b. Free public Mixcloud API (zero Gemini quota — includes official timestamped sections!)
+    // 1b. Free public Mixcloud API (zero Gemini quota — collect official sections + description without returning early!)
     if (platform === 'mixcloud') {
       try {
         const parsedUrl = new URL(url);
         const cleanPath = parsedUrl.pathname.replace(/^\/+|\/+$/g, '');
         if (cleanPath.includes('/')) {
           const mcResp = await fetch(`https://api.mixcloud.com/${cleanPath}/`, {
-            signal: AbortSignal.timeout(5000),
+            signal: AbortSignal.timeout(5500),
             headers: { 'User-Agent': 'Mozilla/5.0 (compatible; UndergroundCrate/1.0)' },
           });
           if (mcResp.ok) {
@@ -124,6 +127,7 @@ async function fetchPublicPageMetadata(
               user?: { name?: string };
               audio_length?: number;
               description?: string;
+              tags?: Array<{ name?: string }>;
               sections?: Array<{
                 start_time?: number;
                 section_type?: string;
@@ -136,7 +140,10 @@ async function fetchPublicPageMetadata(
               meta.durationSec = Math.round(mc.audio_length);
             }
             if (mc.description) meta.description = mc.description.trim();
-            const mcTracks: ParsedLineTrack[] = (mc.sections ?? [])
+            const firstTag = mc.tags?.find((t) => t.name && t.name.trim())?.name?.trim();
+            if (firstTag) meta.genre = firstTag;
+
+            mcSectionTracks = (mc.sections ?? [])
               .filter((s) => s.track?.name && s.track?.artist?.name)
               .map((s) => {
                 const sec = Math.max(0, Math.round(Number(s.start_time) || 0));
@@ -147,9 +154,11 @@ async function fetchPublicPageMetadata(
                   title: String(s.track?.name || '').trim(),
                 };
               });
-            if (mcTracks.length >= 2) {
-              meta.structuredTracks = mcTracks;
-              return meta;
+
+            const mcDescTracks = meta.description ? parseTracklistFromText(meta.description) : [];
+            const initialMerged = mergeParsedTracklists([mcSectionTracks, mcDescTracks]);
+            if (initialMerged.length > 0) {
+              meta.structuredTracks = initialMerged;
             }
           }
         }
@@ -269,14 +278,17 @@ async function fetchPublicPageMetadata(
     const jsonLdTracks = extractJsonLdTracksFromHtml(html);
     const descTracks = meta.description ? parseTracklistFromText(meta.description) : [];
 
-    const candidates = [ytChapters, descTracks, jsonLdTracks].sort(
-      (a, b) => b.length - a.length
-    );
-    if (candidates[0] && candidates[0].length > 0) {
-      meta.structuredTracks = candidates[0];
+    const merged = mergeParsedTracklists([
+      mcSectionTracks,
+      ytChapters,
+      descTracks,
+      jsonLdTracks,
+    ]);
+    if (merged.length > 0) {
+      meta.structuredTracks = merged;
     }
   } catch {
-    // Some social platforms block direct scraping; Gemini handles fallback cleanly
+    // Some social platforms block direct scraping; keep anything collected from Mixcloud API / oEmbed
   }
 
   return meta;
@@ -675,15 +687,30 @@ export function createApiApp(): express.Express {
       const directParsed = scraped.structuredTracks ?? [];
 
       const hasDirectTracks = directParsed.length >= 2;
+      const isSparseLongMixcloud =
+        detected.platform === 'mixcloud' &&
+        directParsed.length < 6 &&
+        (!scraped.durationSec || scraped.durationSec >= 1200) &&
+        Boolean(process.env.GEMINI_API_KEY?.trim());
 
-      // Fast-path: When real timestamped tracks were already extracted from chapters/description/Mixcloud,
-      // return them immediately at ZERO Gemini quota cost!
-      if (hasDirectTracks) {
-        const tracks = hydrateParsedTracks(directParsed);
+      const buildDirectSession = (extraNote?: string): MixSession => {
+        const tracks = hydrateParsedTracks(
+          directParsed,
+          scraped.genre || 'Club / DJ Set',
+          128
+        );
         const durationSec =
           scraped.durationSec ||
           (tracks[tracks.length - 1]?.timestampSec ?? 0) + 270;
-        const session: MixSession = {
+        const avgBpm =
+          tracks.length > 0
+            ? Math.round(tracks.reduce((acc, t) => acc + t.bpm, 0) / tracks.length)
+            : 128;
+        const partialMixcloudHint =
+          detected.platform === 'mixcloud' && tracks.length < 6
+            ? ' Mixcloud solo publicó parcialmente estos temas en sus metadatos; para identificar la sesión entera al 100%, sube el MP3/WAV en "Subir audio directo".'
+            : '';
+        return {
           id: `mix-${Date.now()}`,
           title: scraped.title || 'Sesión DJ extraída del enlace',
           djName: scraped.author || detected.label,
@@ -691,14 +718,21 @@ export function createApiApp(): express.Express {
           sourceUrl: detected.normalizedUrl,
           durationSec,
           durationLabel: formatTimestamp(durationSec),
-          avgBpm: 128,
-          dominantGenre: 'Club / DJ Set',
+          avgBpm,
+          dominantGenre: scraped.genre || 'Club / DJ Set',
           analyzedAt: new Date().toISOString(),
-          summary: `Tracklist real extraída directamente de ${detected.label} (${tracks.length} temas · sin gastar cuota de IA).`,
+          summary:
+            extraNote ||
+            `Tracklist real extraída directamente de ${detected.label} (${tracks.length} temas · sin gastar cuota de IA).${partialMixcloudHint}`,
           tracks,
           sources: [{ title: scraped.title || detected.label, uri: detected.normalizedUrl }],
         };
-        return res.json({ session });
+      };
+
+      // Fast-path: When a full tracklist was extracted directly from chapters/description/Mixcloud,
+      // return it immediately at ZERO Gemini quota cost!
+      if (hasDirectTracks && !isSparseLongMixcloud) {
+        return res.json({ session: buildDirectSession() });
       }
 
       const prompt = [
@@ -711,9 +745,9 @@ export function createApiApp(): express.Express {
           : '',
         extraContext ? `Contexto adicional del usuario: ${extraContext}` : '',
         hasDirectTracks
-          ? `Se han extraído estos ${directParsed.length} temas REALES de los capítulos/descripción de la sesión:\n${directParsed
+          ? `Se han extraído parcialmente estos ${directParsed.length} temas REALES de los metadatos de ${detected.label}:\n${directParsed
               .map((t) => `${t.timestamp} ${t.artist} - ${t.title}`)
-              .join('\n')}\nCONSERVA EXACTAMENTE estos mismos temas, artistas y minutos sin inventar ni omitir ninguno. Enriquécelos con: Remix exacto si existe, BPM real preciso de Beatport/Discogs, clave Camelot exacta (1A-12B) + escala musical (ej. Am, Em, C#m, Gb), sello/año real, energía (1-10) y una guía práctica paso a paso en "transitionNote" explicando cómo mezclar cada tema (compases, EQ LOW y momento de entrada).`
+              .join('\n')}\nCONSERVA EXACTAMENTE estos temas verificados y busca en Google (1001Tracklists, MixesDB, TrackID.net, comentarios o descripción completa) el resto del tracklist REAL de esta sesión sin inventar títulos falsos. Enriquécelos con: Remix exacto si existe, BPM real preciso de Beatport/Discogs, clave Camelot exacta (1A-12B) + escala musical (ej. Am, Em, C#m, Gb), sello/año real, energía (1-10) y una guía práctica paso a paso en "transitionNote" explicando cómo mezclar cada tema.`
           : scraped.description
             ? `Descripción de la página:\n${scraped.description.slice(0, 2400)}\nBusca activamente en Google (1001Tracklists, TrackID.net, MixesDB, Beatport, Discogs, comentarios de YouTube y SoundCloud) el tracklist REAL y exacto de esta sesión. Prioriza títulos verificados y remixes exactos; nunca inventes títulos falsos: si un tema es un unreleased real del DJ, márcalo como "ID - Unreleased". Incluye minutos exactos, BPM real, clave Camelot 1A-12B, escala musical, sello/año y consejo práctico de mezcla.`
             : `Busca activamente en Google (1001Tracklists, MixesDB, TrackID.net, Beatport, Discogs, YouTube y SoundCloud) el título real de esta sesión, el DJ y el tracklist más exacto posible con minutos, remix exacto, BPM real, escala musical, clave Camelot, sello/año y nota técnica de mezcla.`,
@@ -725,7 +759,7 @@ export function createApiApp(): express.Express {
 
       try {
         const ai = getGeminiClient();
-        const response = await generateWithFallback(ai, prompt, !hasDirectTracks);
+        const response = await generateWithFallback(ai, prompt, true);
         const text = response.text;
         if (!text) {
           throw new Error('El motor de análisis no devolvió contenido.');
@@ -750,32 +784,19 @@ export function createApiApp(): express.Express {
           durationSec: scraped.durationSec,
         });
 
-        if (session.tracks.length > 0) {
+        if (session.tracks.length >= directParsed.length && session.tracks.length > 0) {
           return res.json({ session });
+        }
+        if (hasDirectTracks) {
+          return res.json({ session: buildDirectSession() });
         }
       } catch (aiErr) {
         if (hasDirectTracks) {
-          const tracks = hydrateParsedTracks(directParsed);
-          const durationSec =
-            scraped.durationSec ||
-            (tracks[tracks.length - 1]?.timestampSec ?? 0) + 270;
-          const session: MixSession = {
-            id: `mix-${Date.now()}`,
-            title: scraped.title || 'Sesión DJ extraída del enlace',
-            djName: scraped.author || detected.label,
-            platform: detected.platform,
-            sourceUrl: detected.normalizedUrl,
-            durationSec,
-            durationLabel: formatTimestamp(durationSec),
-            avgBpm: 128,
-            dominantGenre: 'Club / DJ Set',
-            analyzedAt: new Date().toISOString(),
-            summary:
-              'Tracklist extraída directamente de los capítulos de la publicación (enriquecimiento IA de BPM/clave en pausa por configuración o límite de cuota).',
-            tracks,
-            sources: [{ title: scraped.title || detected.label, uri: detected.normalizedUrl }],
-          };
-          return res.json({ session });
+          return res.json({
+            session: buildDirectSession(
+              `Tracklist extraída directamente de ${detected.label} (${directParsed.length} temas publicados por la plataforma). Para detectar canciones adicionales sin etiqueta, sube el MP3/WAV en "Subir audio directo".`
+            ),
+          });
         }
 
         const friendly = formatFriendlyApiError(aiErr);
